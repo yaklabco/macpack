@@ -32,6 +32,11 @@ jobs:
         run: zig build test --summary all
       - name: Build a sample universal binary
         run: zig build check-universal --summary all
+      - name: Install zip oracles
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full unzip
+      # Tests and extracts the sample zip with 7z and unzip.
+      - name: Check a sample zip
+        run: zig build check-zip --summary all
 
   macos:
     name: Verify with Apple tools
@@ -49,3 +54,6 @@ jobs:
       # Checks the merged sample with lipo and runs it.
       - name: Verify a sample universal binary
         run: zig build check-universal --summary all
+      # Extracts the sample zip with ditto and unzip, and lists it with zipinfo.
+      - name: Verify a sample zip
+        run: zig build check-zip --summary all
