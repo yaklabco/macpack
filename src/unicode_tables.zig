@@ -16,9 +16,9 @@
 //! Tables for HFS Plus file names. `unicode.zig` is the interface to them.
 
 pub const Decomposition = struct {
-    cp: u21,
+    cp: u16,
     /// The full canonical decomposition of `cp`.
-    to: []const u21,
+    to: []const u16,
 };
 
 pub const CombiningClassRange = struct {
@@ -37,7 +37,8 @@ pub const CaseFold = struct {
 /// The most characters any one character decomposes to.
 pub const max_decomposition_len = 4;
 
-/// Every character that HFS Plus stores decomposed, sorted by `cp`. Hangul
+/// Every character that HFS Plus stores decomposed, sorted by `cp`. All are in
+/// the Basic Multilingual Plane, and so are their decompositions. Hangul
 /// syllables are not listed, since their decomposition is arithmetic.
 pub const decompositions = [_]Decomposition{
     .{ .cp = 0x00C0, .to = &.{ 0x0041, 0x0300 } },
@@ -1010,19 +1011,6 @@ pub const decompositions = [_]Decomposition{
     .{ .cp = 0xFB4C, .to = &.{ 0x05D1, 0x05BF } },
     .{ .cp = 0xFB4D, .to = &.{ 0x05DB, 0x05BF } },
     .{ .cp = 0xFB4E, .to = &.{ 0x05E4, 0x05BF } },
-    .{ .cp = 0x1D15E, .to = &.{ 0x1D157, 0x1D165 } },
-    .{ .cp = 0x1D15F, .to = &.{ 0x1D158, 0x1D165 } },
-    .{ .cp = 0x1D160, .to = &.{ 0x1D158, 0x1D165, 0x1D16E } },
-    .{ .cp = 0x1D161, .to = &.{ 0x1D158, 0x1D165, 0x1D16F } },
-    .{ .cp = 0x1D162, .to = &.{ 0x1D158, 0x1D165, 0x1D170 } },
-    .{ .cp = 0x1D163, .to = &.{ 0x1D158, 0x1D165, 0x1D171 } },
-    .{ .cp = 0x1D164, .to = &.{ 0x1D158, 0x1D165, 0x1D172 } },
-    .{ .cp = 0x1D1BB, .to = &.{ 0x1D1B9, 0x1D165 } },
-    .{ .cp = 0x1D1BC, .to = &.{ 0x1D1BA, 0x1D165 } },
-    .{ .cp = 0x1D1BD, .to = &.{ 0x1D1B9, 0x1D165, 0x1D16E } },
-    .{ .cp = 0x1D1BE, .to = &.{ 0x1D1BA, 0x1D165, 0x1D16E } },
-    .{ .cp = 0x1D1BF, .to = &.{ 0x1D1B9, 0x1D165, 0x1D16F } },
-    .{ .cp = 0x1D1C0, .to = &.{ 0x1D1BA, 0x1D165, 0x1D16F } },
 };
 
 /// Every character with a non-zero canonical combining class, sorted.

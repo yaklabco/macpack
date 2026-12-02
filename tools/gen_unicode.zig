@@ -28,12 +28,17 @@ pub const fast_unicode_compare_url = "https://developer.apple.com/library/archiv
 pub const Range = struct { first: u21, last: u21 };
 
 /// Characters HFS Plus leaves composed, whatever the Unicode Character
-/// Database says. TN1150 gives the first two ranges and Apple's Technical
-/// Q&A QA1173 adds the third.
+/// Database says. TN1150 gives the first two ranges.
+///
+/// The third is every character outside the Basic Multilingual Plane. Apple's
+/// Technical Q&A QA1173 names only U+2F800..U+2FAFF, the supplementary CJK
+/// compatibility ideographs. macOS also leaves composed the only other such
+/// characters that Unicode 3.2 decomposes, a few musical symbols in
+/// U+1D15E..U+1D1C0, which `zig build check-hfs-names` confirms.
 pub const excluded_ranges = [_]Range{
     .{ .first = 0x2000, .last = 0x2FFF },
     .{ .first = 0xF900, .last = 0xFAFF },
-    .{ .first = 0x2F800, .last = 0x2FAFF },
+    .{ .first = 0x10000, .last = 0x10FFFF },
 };
 
 pub fn isExcluded(cp: u21) bool {
@@ -308,9 +313,9 @@ pub fn writeTables(arena: Allocator, w: *Writer, unicode_data: []const u8, case_
         \\//! Tables for HFS Plus file names. `unicode.zig` is the interface to them.
         \\
         \\pub const Decomposition = struct {{
-        \\    cp: u21,
+        \\    cp: u16,
         \\    /// The full canonical decomposition of `cp`.
-        \\    to: []const u21,
+        \\    to: []const u16,
         \\}};
         \\
         \\pub const CombiningClassRange = struct {{
@@ -337,6 +342,11 @@ pub fn writeTables(arena: Allocator, w: *Writer, unicode_data: []const u8, case_
         full.clearRetainingCapacity();
         try decompose(arena, &mappings, c.cp, &full, 0);
         longest = @max(longest, full.items.len);
+        // Only BMP characters are decomposed, and they decompose to BMP
+        // characters, so the table can hold UTF-16 code units.
+        for (full.items) |to| {
+            if (to > 0xFFFF) return error.BadUnicodeData;
+        }
 
         try body.writer.print("    .{{ .cp = 0x{X:0>4}, .to = &.{{", .{c.cp});
         // zig fmt puts no spaces inside the braces of a one-element list.
@@ -355,7 +365,8 @@ pub fn writeTables(arena: Allocator, w: *Writer, unicode_data: []const u8, case_
         \\/// The most characters any one character decomposes to.
         \\pub const max_decomposition_len = {d};
         \\
-        \\/// Every character that HFS Plus stores decomposed, sorted by `cp`. Hangul
+        \\/// Every character that HFS Plus stores decomposed, sorted by `cp`. All are in
+        \\/// the Basic Multilingual Plane, and so are their decompositions. Hangul
         \\/// syllables are not listed, since their decomposition is arithmetic.
         \\pub const decompositions = [_]Decomposition{{
         \\
@@ -508,7 +519,6 @@ test "tables hold full decompositions, merged class ranges and the case folds" {
         // Decomposed through U+00C5.
         "    .{ .cp = 0x01FA, .to = &.{ 0x0041, 0x030A, 0x0301 } },\n",
         "    .{ .cp = 0x0340, .to = &.{0x0300} },\n",
-        "    .{ .cp = 0x1D15E, .to = &.{ 0x1D157, 0x1D165 } },\n",
         "    .{ .first = 0x0300, .last = 0x0301, .class = 230 },\n",
         "    .{ .first = 0x0316, .last = 0x0316, .class = 220 },\n",
         "    .{ .first = 0x0340, .last = 0x0340, .class = 230 },\n",
@@ -518,8 +528,9 @@ test "tables hold full decompositions, merged class ranges and the case folds" {
     }) |expected| {
         try testing.expect(std.mem.find(u8, tables, expected) != null);
     }
-    // U+212B is in an excluded range, so it has no entry.
+    // U+212B and U+1D15E are in excluded ranges, so they have no entries.
     try testing.expect(std.mem.find(u8, tables, "0x212B") == null);
+    try testing.expect(std.mem.find(u8, tables, "0x1D15E") == null);
 }
 
 test "a decomposition that refers to itself is rejected" {

@@ -49,7 +49,7 @@ defer gpa.free(name);
 const order = macpack.unicode.compareNames(name, other_name);
 ```
 
-Both follow Apple's [TN1150](https://developer.apple.com/library/archive/technotes/tn/tn1150.html) and not the current Unicode standard, because HFS+ froze its tables. Names are decomposed with the Unicode 3.2 tables, apart from three ranges that stay composed. Names are compared without regard to case, using the technote's own folding table. The tables are generated from the data in [tools/unicode](tools/unicode/README.md).
+Both follow Apple's [TN1150](https://developer.apple.com/library/archive/technotes/tn/tn1150.html) and not the current Unicode standard, because HFS+ froze its tables. Names are decomposed with the Unicode 3.2 tables, apart from the characters that HFS+ leaves composed. Names are compared without regard to case, using the technote's own folding table. Where the technote is silent, names are stored as macOS stores them. The tables are generated from the data in [tools/unicode](tools/unicode/README.md).
 
 ## Development
 
@@ -64,7 +64,7 @@ zig build gen-unicode       # regenerate src/unicode_tables.zig
 
 On macOS, `check-universal` also verifies the sample with `lipo` and runs it. CI runs it on both Linux and macOS.
 
-`check-hfs-names` needs macOS to do its work. It creates a scratch HFS+ disk image with `hdiutil`, makes files on it, and checks that macOS stores and sorts their names as `unicode.hfsName` and `unicode.compareNames` say. CI runs it on macOS.
+`check-hfs-names` needs macOS to do its work. It creates a scratch HFS+ disk image with `hdiutil`, makes about 115,000 files on it, and checks that macOS stores and sorts their names as `unicode.hfsName` and `unicode.compareNames` say. CI runs it on macOS.
 
 ## License
 

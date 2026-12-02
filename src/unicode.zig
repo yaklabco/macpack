@@ -9,11 +9,15 @@
 //!
 //! - Names are stored fully decomposed, with combining marks in canonical
 //!   order. The decompositions are those of Unicode 3.2, which Mac OS X 10.3
-//!   and later use. Characters in U+2000..U+2FFF, U+F900..U+FAFF and
-//!   U+2F800..U+2FAFF stay composed, and Hangul syllables become conjoining
-//!   jamos.
+//!   and later use. Characters in U+2000..U+2FFF and U+F900..U+FAFF stay
+//!   composed, and so does every character outside the Basic Multilingual
+//!   Plane. Hangul syllables become conjoining jamos.
 //! - Names are ordered by TN1150's FastUnicodeCompare routine, which folds
 //!   case with its own table and skips a few ignorable code points.
+//!
+//! Where the technote is silent, names are stored as macOS stores them, so
+//! that macOS can open every file it lists. `zig build check-hfs-names`
+//! compares this module with an HFS Plus volume on macOS.
 //!
 //! The tables are in `unicode_tables.zig`, which `zig build gen-unicode`
 //! generates.
@@ -35,6 +39,11 @@ pub const max_name_units = 255;
 /// programs, so the POSIX name "a:b" is stored as "a/b". A '/' in `utf8`
 /// cannot come from a POSIX name. It is stored as ':', which keeps the
 /// mapping reversible.
+///
+/// Two more rules come from macOS and not from TN1150. U+2400, the symbol
+/// for NUL, is stored as NUL, because that is how macOS spells a stored NUL
+/// in a path. U+FFFE and U+FFFF fail with InvalidUtf8, because macOS takes
+/// them for malformed input and would never look up a name that holds them.
 pub fn hfsName(gpa: std.mem.Allocator, utf8: []const u8) NameError![]u16 {
     var buf: [max_name_units]u16 = undefined;
     return gpa.dupe(u16, try hfsNameBuf(&buf, utf8));
@@ -53,6 +62,11 @@ pub fn hfsNameBuf(buf: *[max_name_units]u16, utf8: []const u8) error{ InvalidUtf
         switch (cp) {
             ':' => try name.append('/'),
             '/' => try name.append(':'),
+            // A path cannot hold NUL, so macOS shows a stored NUL as U+2400,
+            // the symbol for NUL, and stores U+2400 as NUL.
+            0x2400 => try name.append(0),
+            // macOS takes these two noncharacters for malformed input.
+            0xFFFE, 0xFFFF => return error.InvalidUtf8,
             hangul.first_syllable...hangul.last_syllable => {
                 // The arithmetic of the Unicode standard, section 3.12
                 // (section 3.10 in the Unicode 2.0 book that TN1150 cites).
@@ -124,19 +138,21 @@ const hangul = struct {
 };
 
 /// The full decomposition of `cp`, or null if HFS Plus stores it as it is.
-fn decomposition(cp: u21) ?[]const u21 {
+fn decomposition(cp: u21) ?[]const u16 {
     const all = &tables.decompositions;
-    if (cp < all[0].cp) return null;
-    const index = std.sort.binarySearch(tables.Decomposition, all, cp, struct {
-        fn order(key: u21, d: tables.Decomposition) std.math.Order {
+    // Characters outside the Basic Multilingual Plane are never decomposed.
+    if (cp < all[0].cp or cp > 0xFFFF) return null;
+    const index = std.sort.binarySearch(tables.Decomposition, all, @as(u16, @intCast(cp)), struct {
+        fn order(key: u16, d: tables.Decomposition) std.math.Order {
             return std.math.order(key, d.cp);
         }
     }.order) orelse return null;
     return all[index].to;
 }
 
-/// The canonical combining class of `cp`. Zero for base characters.
-fn combiningClass(cp: u21) u8 {
+/// The canonical combining class of `cp` in Unicode 3.2. Zero for base
+/// characters, and for characters that Unicode 3.2 does not define.
+pub fn combiningClass(cp: u21) u8 {
     const all = &tables.combining_classes;
     if (cp < all[0].first) return 0;
     const index = std.sort.binarySearch(tables.CombiningClassRange, all, cp, struct {
@@ -320,9 +336,15 @@ test "characters in the excluded ranges stay composed" {
     // U+F900..U+FAFF: CJK compatibility ideographs.
     try expectName(&.{0xF900}, "\u{F900}");
     try expectName(&.{0xFA2D}, "\u{FA2D}");
-    // U+2F800..U+2FAFF: the supplementary CJK compatibility ideographs.
+}
+
+test "characters outside the BMP stay composed" {
+    // The supplementary CJK compatibility ideographs, which QA1173 names.
     try expectName(&.{ 0xD87E, 0xDC00 }, "\u{2F800}");
     try expectName(&.{ 0xD87E, 0xDE1D }, "\u{2FA1D}");
+    // Musical symbols. Unicode 3.2 decomposes these, and macOS does not.
+    try expectName(&.{ 0xD834, 0xDD5E }, "\u{1D15E}");
+    try expectName(&.{ 0xD834, 0xDDC0 }, "\u{1D1C0}");
 }
 
 test "characters next to the excluded ranges are decomposed" {
@@ -336,8 +358,27 @@ test "characters next to the excluded ranges are decomposed" {
 test "characters outside the BMP are stored as surrogate pairs" {
     try expectName(&.{ 0xD83D, 0xDE00 }, "\u{1F600}");
     try expectName(&.{ 0xD800, 0xDC00, 0xDBFF, 0xDFFF }, "\u{10000}\u{10FFFF}");
-    // A musical symbol that Unicode 3.2 decomposes.
-    try expectName(&.{ 0xD834, 0xDD57, 0xD834, 0xDD65 }, "\u{1D15E}");
+}
+
+test "the symbol for NUL is stored as NUL" {
+    // macOS cannot pass NUL in a path, so it shows a stored NUL as U+2400
+    // and stores U+2400 as NUL.
+    try expectName(&.{ 'a', 0, 'b' }, "a\u{2400}b");
+    try expectName(&.{0}, "\u{2400}");
+    // The neighbours of U+2400 are stored as they are.
+    try expectName(&.{ 0x23FF, 0x2401 }, "\u{23FF}\u{2401}");
+    // So the symbol sorts where NUL does: after everything else.
+    try expectNameOrder(.gt, "\u{2400}", "\u{FFFD}");
+}
+
+test "U+FFFE and U+FFFF are rejected" {
+    // macOS takes these two for malformed input and stores an escaped form
+    // of their bytes, so no name can hold them.
+    try testing.expectError(error.InvalidUtf8, hfsName(testing.allocator, "\u{FFFE}"));
+    try testing.expectError(error.InvalidUtf8, hfsName(testing.allocator, "name\u{FFFF}.txt"));
+    // Other noncharacters are stored as they are.
+    try expectName(&.{ 0xFDD0, 0xFFFD }, "\u{FDD0}\u{FFFD}");
+    try expectName(&.{ 0xD83F, 0xDFFE, 0xDBFF, 0xDFFF }, "\u{1FFFE}\u{10FFFF}");
 }
 
 test "decompositions added after Unicode 3.2 are not applied" {
@@ -572,27 +613,12 @@ test "every generated decomposition is applied, and is itself fully decomposed" 
     var buf: [max_name_units]u16 = undefined;
     var utf8: [16]u8 = undefined;
     for (tables.decompositions) |d| {
-        var expected: [8]u16 = undefined;
-        var len: usize = 0;
-        for (d.to) |cp| len += encodeUtf16(cp, expected[len..]);
-
         const cp_len = try std.unicode.utf8Encode(d.cp, &utf8);
-        try testing.expectEqualSlices(u16, expected[0..len], try hfsNameBuf(&buf, utf8[0..cp_len]));
+        try testing.expectEqualSlices(u16, d.to, try hfsNameBuf(&buf, utf8[0..cp_len]));
 
         // Converting the decomposed form changes nothing.
         var decomposed_len: usize = 0;
-        for (d.to) |cp| decomposed_len += try std.unicode.utf8Encode(cp, utf8[decomposed_len..]);
-        try testing.expectEqualSlices(u16, expected[0..len], try hfsNameBuf(&buf, utf8[0..decomposed_len]));
+        for (d.to) |unit| decomposed_len += try std.unicode.utf8Encode(unit, utf8[decomposed_len..]);
+        try testing.expectEqualSlices(u16, d.to, try hfsNameBuf(&buf, utf8[0..decomposed_len]));
     }
-}
-
-fn encodeUtf16(cp: u21, out: []u16) usize {
-    if (cp < 0x10000) {
-        out[0] = @intCast(cp);
-        return 1;
-    }
-    const v = cp - 0x10000;
-    out[0] = @intCast(0xD800 + (v >> 10));
-    out[1] = @intCast(0xDC00 + (v & 0x3FF));
-    return 2;
 }

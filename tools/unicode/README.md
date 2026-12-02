@@ -13,7 +13,7 @@ The header of each file says what was kept. The `NOTICE` file at the top of the 
 
 HFS+ fixes both tables for good, because a change would make existing volumes unreadable. TN1150 says that Mac OS X 10.3 and later decompose names with the Unicode 3.2 tables, and that names are compared with the table of its `FastUnicodeCompare` routine. Later Unicode versions must not be used here.
 
-Three ranges stay composed whatever the Unicode data says: U+2000 to U+2FFF and U+F900 to U+FAFF (TN1150), and U+2F800 to U+2FAFF (Apple Technical Q&A [QA1173](https://developer.apple.com/library/archive/qa/qa1173/_index.html)). The trimmed Unicode data leaves their decompositions out, and the generator skips them if it is given the complete file.
+Some characters stay composed whatever the Unicode data says. TN1150 names U+2000 to U+2FFF and U+F900 to U+FAFF. Every character outside the Basic Multilingual Plane also stays composed. Apple Technical Q&A [QA1173](https://developer.apple.com/library/archive/qa/qa1173/_index.html) names only U+2F800 to U+2FAFF there, but macOS leaves the musical symbols U+1D15E to U+1D1C0 composed too, and those are the only other such characters that Unicode 3.2 decomposes. `zig build check-hfs-names` checks this on macOS. The trimmed Unicode data leaves all of these decompositions out, and the generator skips them if it is given the complete file.
 
 Hangul syllables have no entries. `src/unicode.zig` decomposes them by arithmetic, as TN1150 requires.
 
