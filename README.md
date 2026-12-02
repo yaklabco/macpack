@@ -4,7 +4,7 @@ Package macOS apps from any host, in pure Zig.
 
 macpack turns a built `.app` into the artefacts you ship: a universal binary, a zip, and a compressed drag-to-install disk image. It needs no Apple tools, no shell scripts and no Mac, so `zig build` can produce a release from Linux. Code signing and notarization are left to [rcodesign](https://github.com/indygreg/apple-platform-rs).
 
-macpack is in early development. Universal binaries, zips, HFS+ volumes and drag-to-install disk images work today.
+macpack 0.1.0 is the first release. Universal binaries, zips, HFS+ volumes and drag-to-install disk images work today.
 
 You can use macpack three ways: from `build.zig` through its build helpers, as the `macpack` command line tool, or as a Zig library. The sections after those two cover the library, one module at a time.
 
@@ -13,7 +13,7 @@ You can use macpack three ways: from `build.zig` through its build helpers, as t
 Add macpack to your `build.zig.zon`:
 
 ```sh
-zig fetch --save git+https://github.com/yaklabco/macpack
+zig fetch --save git+https://github.com/yaklabco/macpack#v0.1.0
 ```
 
 Then call the helpers from your `build.zig`. Each one adds a step that runs the `macpack` tool and returns its output as a `std.Build.LazyPath`, so the result is cached and can feed any other step. This example builds an app for both Mac architectures, merges them, lays out `Demo.app`, zips it and makes a disk image of it:

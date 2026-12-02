@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-02
+
 ### Added
 
 - `fat.merge` and `fat.plan`: merge thin 64-bit Mach-O files into a universal binary, as `lipo -create` does. Slices are ordered by alignment and placed on 4 KiB (x86_64) or 16 KiB (arm64) boundaries.
@@ -20,6 +22,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Build helpers for dependents: `addUniversal`, `addZip`, `addUdif` and `addDmg` in macpack's `build.zig` run the `macpack` tool as cached build steps and return their outputs as `LazyPath`s. [examples/consumer](examples/consumer) uses them to build a universal binary, a zipped app bundle and a disk image, and `zig build check-consumer` builds it and, on macOS, verifies the results with `lipo`, `ditto` and `hdiutil`.
 - `udif.validate`: check a volume and options as `udif.write` would, without writing anything.
 
-### Fixed
-
-- `udif.write` reported running out of memory while building its block table or property list as `error.WriteFailed`. It now returns `error.OutOfMemory`.
+[Unreleased]: https://github.com/yaklabco/macpack/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/yaklabco/macpack/releases/tag/v0.1.0
