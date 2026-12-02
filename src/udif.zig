@@ -130,8 +130,10 @@ pub fn write(
 
         packed_buf.clearRetainingCapacity();
         compressor.* = try .init(&packed_buf.writer, window, .zlib, options.compression);
-        try compressor.writer.writeAll(data);
-        try compressor.finish();
+        // A write into memory fails only when it cannot allocate. The same
+        // holds for the block table and the property list below.
+        compressor.writer.writeAll(data) catch return error.OutOfMemory;
+        compressor.finish() catch return error.OutOfMemory;
         const zipped = packed_buf.written();
 
         // Keep incompressible chunks as they are.
@@ -150,20 +152,20 @@ pub fn write(
     const blkx_crc = volume_crc.final();
     var mish_buf: Writer.Allocating = try .initCapacity(gpa, mish_header_size + chunks.len * chunk_entry_size);
     defer mish_buf.deinit();
-    try writeMish(&mish_buf.writer, .{
+    writeMish(&mish_buf.writer, .{
         .sector_count = sector_count,
         .buffers_needed = options.chunk_sectors + 8,
         .block_descriptors = @bitCast(whole_disk_id),
         .checksum = blkx_crc,
-    }, chunks);
+    }, chunks) catch return error.OutOfMemory;
 
     var xml: Writer.Allocating = .init(gpa);
     defer xml.deinit();
-    try writePlist(&xml.writer, &.{.{
+    writePlist(&xml.writer, &.{.{
         .name = options.partition_name,
         .id = whole_disk_id,
         .mish = mish_buf.written(),
-    }});
+    }}) catch return error.OutOfMemory;
     try w.writeAll(xml.written());
 
     try writeKoly(w, .{
@@ -814,6 +816,17 @@ test "incompressible chunks are stored raw" {
     const back = try internal.extract(testing.allocator, image);
     defer testing.allocator.free(back);
     try testing.expectEqualSlices(u8, &volume, back);
+}
+
+test "running out of memory is error.OutOfMemory, never WriteFailed" {
+    var volume: [3 * 4096]u8 = undefined;
+    fillPattern(&volume, 7);
+    try testing.checkAllAllocationFailures(testing.allocator, writeDiscarding, .{&volume});
+}
+
+fn writeDiscarding(allocator: Allocator, volume: []const u8) !void {
+    var discard: Writer.Discarding = .init(&.{});
+    try write(allocator, &discard.writer, volume, .{ .chunk_sectors = 8 });
 }
 
 test "output is deterministic" {
