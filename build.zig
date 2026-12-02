@@ -54,8 +54,10 @@ fn addCheckUniversal(b: *std.Build, macpack: *std.Build.Step.Compile) void {
 
     if (builtin.os.tag != .macos) return;
 
-    const verify = b.addSystemCommand(&.{ "lipo", "-verify_arch", "x86_64", "arm64" });
+    // lipo takes the input file before the command.
+    const verify = b.addSystemCommand(&.{"lipo"});
     verify.addFileArg(universal);
+    verify.addArgs(&.{ "-verify_arch", "x86_64", "arm64" });
     step.dependOn(&verify.step);
 
     const info = b.addSystemCommand(&.{ "lipo", "-info" });
