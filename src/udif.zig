@@ -86,6 +86,13 @@ const image_variant_device = 1;
 /// partition map.
 const whole_disk_id: i32 = -1;
 
+/// Check that `write` would accept `volume` and `options`, without writing.
+pub fn validate(volume: []const u8, options: Options) Error!void {
+    if (volume.len == 0) return error.EmptyVolume;
+    if (volume.len % sector_size != 0) return error.NotSectorAligned;
+    if (options.chunk_sectors == 0) return error.InvalidChunkSize;
+}
+
 /// Write `volume` as a UDZO image to `w`. `volume` holds whole sectors.
 pub fn write(
     gpa: Allocator,
@@ -93,9 +100,7 @@ pub fn write(
     volume: []const u8,
     options: Options,
 ) (Error || Allocator.Error || Writer.Error)!void {
-    if (volume.len == 0) return error.EmptyVolume;
-    if (volume.len % sector_size != 0) return error.NotSectorAligned;
-    if (options.chunk_sectors == 0) return error.InvalidChunkSize;
+    try validate(volume, options);
 
     const sector_count: u64 = volume.len / sector_size;
     const chunk_bytes: usize = @as(usize, options.chunk_sectors) * sector_size;
@@ -847,6 +852,13 @@ test "rejects volumes that are empty or not whole sectors" {
     try testing.expectError(error.EmptyVolume, writeAlloc("", .{}));
     try testing.expectError(error.NotSectorAligned, writeAlloc(&@as([513]u8, @splat(0)), .{}));
     try testing.expectError(error.InvalidChunkSize, writeAlloc(&zero_sector, .{ .chunk_sectors = 0 }));
+}
+
+test "validate reports what write would refuse, without writing" {
+    try testing.expectError(error.EmptyVolume, validate("", .{}));
+    try testing.expectError(error.NotSectorAligned, validate(&@as([513]u8, @splat(0)), .{}));
+    try testing.expectError(error.InvalidChunkSize, validate(&zero_sector, .{ .chunk_sectors = 0 }));
+    try validate(&zero_sector, .{});
 }
 
 test "master checksum matches one hdiutil computed" {

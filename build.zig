@@ -3,6 +3,100 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+// Build helpers for packages that depend on macpack. Each one adds a step
+// that runs the `macpack` tool and returns its output as a cached LazyPath:
+//
+//     const macpack = @import("macpack");
+//     const dep = b.dependency("macpack", .{ .optimize = .ReleaseSafe });
+//     const universal = macpack.addUniversal(b, dep, .{
+//         .inputs = &.{ arm64_exe.getEmittedBin(), x86_64_exe.getEmittedBin() },
+//         .name = "UTCBar",
+//     });
+//
+// Pass no `target` to `b.dependency`. The helpers run the tool on the build
+// host, so it must be built for the host, which is the default.
+
+pub const UniversalOptions = struct {
+    /// Thin 64-bit Mach-O files, one per architecture, such as the emitted
+    /// binaries of one executable built for aarch64-macos and x86_64-macos.
+    inputs: []const std.Build.LazyPath,
+    /// The output's file name.
+    name: []const u8,
+};
+
+/// Merge thin Mach-O files into a universal binary, as `lipo -create` does.
+pub fn addUniversal(b: *std.Build, dep: *std.Build.Dependency, options: UniversalOptions) std.Build.LazyPath {
+    const run = runTool(b, dep, b.fmt("macpack fat {s}", .{options.name}));
+    run.addArgs(&.{ "fat", "-o" });
+    const output = run.addOutputFileArg(options.name);
+    run.addArg("--");
+    for (options.inputs) |input| run.addFileArg(input);
+    return output;
+}
+
+pub const ZipOptions = struct {
+    /// The directory to zip, such as an app bundle.
+    dir: std.Build.LazyPath,
+    /// The name every entry goes under, such as "UTCBar.app". An empty
+    /// prefix puts the directory's contents at the top level. There is no
+    /// default, because a generated directory's own name is a cache hash.
+    prefix: []const u8,
+    /// The output's file name, such as "UTCBar.zip".
+    name: []const u8,
+};
+
+/// Zip a directory tree, keeping symlinks and execute bits, as
+/// `ditto -c -k --keepParent` does.
+///
+/// A generated directory, such as a WriteFiles or Run step output, is
+/// cached: its path changes whenever its contents do. For any other
+/// directory, such as one in the source tree, the build cannot see a change
+/// inside it, so the zip step runs on every build.
+pub fn addZip(b: *std.Build, dep: *std.Build.Dependency, options: ZipOptions) std.Build.LazyPath {
+    const run = runTool(b, dep, b.fmt("macpack zip {s}", .{options.name}));
+    run.addArgs(&.{ "zip", "-o" });
+    const output = run.addOutputFileArg(options.name);
+    run.addArgs(&.{ "--prefix", options.prefix, "--" });
+    run.addDirectoryArg(options.dir);
+    switch (options.dir) {
+        .generated => {},
+        else => run.has_side_effects = true,
+    }
+    return output;
+}
+
+pub const UdifOptions = struct {
+    /// A raw disk volume, such as an HFS+ volume image.
+    volume: std.Build.LazyPath,
+    /// The output's file name, such as "UTCBar.dmg".
+    name: []const u8,
+};
+
+/// Wrap a raw disk volume in a compressed UDZO disk image.
+pub fn addUdif(b: *std.Build, dep: *std.Build.Dependency, options: UdifOptions) std.Build.LazyPath {
+    const run = runTool(b, dep, b.fmt("macpack udif {s}", .{options.name}));
+    run.addArgs(&.{ "udif", "-o" });
+    const output = run.addOutputFileArg(options.name);
+    run.addArg("--");
+    run.addFileArg(options.volume);
+    return output;
+}
+
+/// A step that runs the `macpack` tool from `dep`, which must be built for
+/// the build host.
+fn runTool(b: *std.Build, dep: *std.Build.Dependency, name: []const u8) *std.Build.Step.Run {
+    const tool = dep.artifact("macpack");
+    const target = tool.rootModuleTarget();
+    const host = b.graph.host.result;
+    if (target.cpu.arch != host.cpu.arch or target.os.tag != host.os.tag) {
+        std.debug.panic("the macpack dependency is built for {t}-{t}, but its helpers run it on this {t}-{t} host; " ++
+            "pass no target to b.dependency(\"macpack\", ...)", .{ target.cpu.arch, target.os.tag, host.cpu.arch, host.os.tag });
+    }
+    const run = b.addRunArtifact(tool);
+    run.setName(name);
+    return run;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -27,13 +121,30 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = mod });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    // The command line tool's own tests, such as argument parsing.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.root_module })).step);
 
     addCheckUniversal(b, exe);
+    addCheckConsumer(b);
     addCheckZip(b);
     addCheckUdif(b);
     addCheckHfsplus(b);
     addGenUnicode(b, test_step);
     addCheckHfsNames(b, mod);
+}
+
+/// `zig build check-consumer`: build examples/consumer, a separate package
+/// that uses the build helpers as a dependent would, and run its own
+/// `check` step. On macOS that verifies the outputs with Apple's tools.
+fn addCheckConsumer(b: *std.Build) void {
+    const step = b.step("check-consumer", "Build the example that uses the build helpers; on macOS, verify its output with lipo and ditto");
+    const run = std.Build.Step.Run.create(b, "zig build check (examples/consumer)");
+    run.addFileArg(.zig_exe);
+    run.addArgs(&.{ "build", "check", "--summary", "all" });
+    run.setCwd(b.path("examples/consumer"));
+    // The nested build has its own cache, and this step cannot see its inputs.
+    run.has_side_effects = true;
+    step.dependOn(&run.step);
 }
 
 /// `zig build check-zip`: zip a sample app bundle with nested directories,
