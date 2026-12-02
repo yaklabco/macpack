@@ -27,11 +27,14 @@ jobs:
         with:
           version: 0.17.1
       - name: Check formatting
-        run: zig fmt --check build.zig src test tools
+        run: zig fmt --check build.zig src test tools examples
       - name: Unit tests
         run: zig build test --summary all
       - name: Build a sample universal binary
         run: zig build check-universal --summary all
+      # Builds examples/consumer, which uses the build helpers as an app would.
+      - name: Build the build helper example
+        run: zig build check-consumer --summary all
       - name: Install zip oracles
         run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full unzip
       # Tests and extracts the sample zip with 7z and unzip.
@@ -57,6 +60,10 @@ jobs:
       # Checks the merged sample with lipo and runs it.
       - name: Verify a sample universal binary
         run: zig build check-universal --summary all
+      # Builds examples/consumer, checks its universal binary with lipo,
+      # extracts its zip with ditto and runs the extracted app.
+      - name: Verify the build helper example
+        run: zig build check-consumer --summary all
       # Extracts the sample zip with ditto and unzip, and lists it with zipinfo.
       - name: Verify a sample zip
         run: zig build check-zip --summary all
