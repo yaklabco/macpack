@@ -10,8 +10,9 @@
 //! - Names are stored fully decomposed, with combining marks in canonical
 //!   order. The decompositions are those of Unicode 3.2, which Mac OS X 10.3
 //!   and later use. Characters in U+2000..U+2FFF and U+F900..U+FAFF stay
-//!   composed, and so does every character outside the Basic Multilingual
-//!   Plane. Hangul syllables become conjoining jamos.
+//!   composed. Characters outside the Basic Multilingual Plane are left as
+//!   they are: none is decomposed, and none counts as a combining mark.
+//!   Hangul syllables become conjoining jamos.
 //! - Names are ordered by TN1150's FastUnicodeCompare routine, which folds
 //!   case with its own table and skips a few ignorable code points.
 //!
@@ -150,13 +151,14 @@ fn decomposition(cp: u21) ?[]const u16 {
     return all[index].to;
 }
 
-/// The canonical combining class of `cp` in Unicode 3.2. Zero for base
-/// characters, and for characters that Unicode 3.2 does not define.
+/// The canonical combining class HFS Plus gives `cp`: its class in Unicode
+/// 3.2 if it is in the Basic Multilingual Plane, and zero otherwise. Zero
+/// marks a base character, which combining marks do not move past.
 pub fn combiningClass(cp: u21) u8 {
     const all = &tables.combining_classes;
-    if (cp < all[0].first) return 0;
-    const index = std.sort.binarySearch(tables.CombiningClassRange, all, cp, struct {
-        fn order(key: u21, r: tables.CombiningClassRange) std.math.Order {
+    if (cp < all[0].first or cp > 0xFFFF) return 0;
+    const index = std.sort.binarySearch(tables.CombiningClassRange, all, @as(u16, @intCast(cp)), struct {
+        fn order(key: u16, r: tables.CombiningClassRange) std.math.Order {
             if (key < r.first) return .lt;
             if (key > r.last) return .gt;
             return .eq;
@@ -309,6 +311,16 @@ test "marks of the same class keep their order" {
     try expectName(&.{ 'a', 0x0301, 0x0300 }, "a\u{0301}\u{0300}");
     try expectName(&.{ 'a', 0x0300, 0x0301 }, "a\u{0300}\u{0301}");
     try expectName(&.{ 'a', 0x0323, 0x0301, 0x0300 }, "a\u{0301}\u{0300}\u{0323}");
+}
+
+test "marks outside the BMP are not reordered" {
+    // U+1D165, a musical stem, has class 216 in Unicode 3.2. macOS gives
+    // every character outside the BMP class zero, so it acts as a base.
+    try expectName(&.{ 'a', 0x0301, 0xD834, 0xDD65 }, "a\u{0301}\u{1D165}");
+    try expectName(&.{ 'a', 0xD834, 0xDD65, 0x0334 }, "a\u{1D165}\u{0334}");
+    try expectName(&.{ 'a', 0xD834, 0xDD6D, 0xD834, 0xDD65 }, "a\u{1D16D}\u{1D165}");
+    // Marks on either side of it are not sorted across it.
+    try expectName(&.{ 'a', 0x0301, 0xD834, 0xDD65, 0x0323 }, "a\u{0301}\u{1D165}\u{0323}");
 }
 
 test "marks do not move past a base character" {

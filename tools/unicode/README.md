@@ -15,6 +15,8 @@ HFS+ fixes both tables for good, because a change would make existing volumes un
 
 Some characters stay composed whatever the Unicode data says. TN1150 names U+2000 to U+2FFF and U+F900 to U+FAFF. Every character outside the Basic Multilingual Plane also stays composed. Apple Technical Q&A [QA1173](https://developer.apple.com/library/archive/qa/qa1173/_index.html) names only U+2F800 to U+2FAFF there, but macOS leaves the musical symbols U+1D15E to U+1D1C0 composed too, and those are the only other such characters that Unicode 3.2 decomposes. `zig build check-hfs-names` checks this on macOS. The trimmed Unicode data leaves all of these decompositions out, and the generator skips them if it is given the complete file.
 
+Combining classes are kept for the Basic Multilingual Plane only. macOS does not reorder the combining marks of the other planes, which in Unicode 3.2 are the musical marks U+1D165 to U+1D1AD, so HFS+ in effect gives them class zero.
+
 Hangul syllables have no entries. `src/unicode.zig` decomposes them by arithmetic, as TN1150 requires.
 
 ## Rebuilding the inputs

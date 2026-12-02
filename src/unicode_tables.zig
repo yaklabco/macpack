@@ -22,8 +22,8 @@ pub const Decomposition = struct {
 };
 
 pub const CombiningClassRange = struct {
-    first: u21,
-    last: u21,
+    first: u16,
+    last: u16,
     /// Canonical combining class of every character in the range.
     class: u8,
 };
@@ -1013,7 +1013,8 @@ pub const decompositions = [_]Decomposition{
     .{ .cp = 0xFB4E, .to = &.{ 0x05E4, 0x05BF } },
 };
 
-/// Every character with a non-zero canonical combining class, sorted.
+/// Every character of the Basic Multilingual Plane with a non-zero canonical
+/// combining class, sorted. HFS Plus gives all other characters class zero.
 pub const combining_classes = [_]CombiningClassRange{
     .{ .first = 0x0300, .last = 0x0314, .class = 230 },
     .{ .first = 0x0315, .last = 0x0315, .class = 232 },
@@ -1170,14 +1171,6 @@ pub const combining_classes = [_]CombiningClassRange{
     .{ .first = 0x3099, .last = 0x309A, .class = 8 },
     .{ .first = 0xFB1E, .last = 0xFB1E, .class = 26 },
     .{ .first = 0xFE20, .last = 0xFE23, .class = 230 },
-    .{ .first = 0x1D165, .last = 0x1D166, .class = 216 },
-    .{ .first = 0x1D167, .last = 0x1D169, .class = 1 },
-    .{ .first = 0x1D16D, .last = 0x1D16D, .class = 226 },
-    .{ .first = 0x1D16E, .last = 0x1D172, .class = 216 },
-    .{ .first = 0x1D17B, .last = 0x1D182, .class = 220 },
-    .{ .first = 0x1D185, .last = 0x1D189, .class = 230 },
-    .{ .first = 0x1D18A, .last = 0x1D18B, .class = 220 },
-    .{ .first = 0x1D1AA, .last = 0x1D1AD, .class = 230 },
 };
 
 /// Every UTF-16 code unit that does not fold to itself, sorted by `from`.

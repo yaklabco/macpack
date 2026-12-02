@@ -102,9 +102,17 @@ fn parseCharacter(arena: Allocator, raw_line: []const u8) Error!?Character {
     };
 }
 
+/// Whether HFS Plus gives this character a combining class. It does so only
+/// in the Basic Multilingual Plane: macOS does not reorder the combining
+/// marks of the other planes, which in Unicode 3.2 are musical symbols in
+/// U+1D165..U+1D1AD. `zig build check-hfs-names` confirms this.
+fn hasClass(c: Character) bool {
+    return c.class != 0 and c.cp <= 0xFFFF;
+}
+
 /// Whether the tables need this character's line.
 fn isNeeded(c: Character) bool {
-    return c.class != 0 or (c.mapping.len != 0 and !isExcluded(c.cp));
+    return hasClass(c) or (c.mapping.len != 0 and !isExcluded(c.cp));
 }
 
 /// Writes the trimmed copy of UnicodeData.txt: a header, then every needed
@@ -121,7 +129,8 @@ pub fn writeTrimmedUnicodeData(arena: Allocator, w: *Writer, unicode_data: []con
         \\# Do not edit.
         \\#
         \\# Kept, unchanged, is every line whose character has either
-        \\#   - a non-zero canonical combining class (field 3), or
+        \\#   - a non-zero canonical combining class (field 3) and a code point in the
+        \\#     Basic Multilingual Plane, or
         \\#   - a canonical decomposition (field 5 with no <tag>) and a code point
         \\#     outside the ranges that HFS Plus leaves composed:
         \\
@@ -280,7 +289,7 @@ pub fn writeTables(arena: Allocator, w: *Writer, unicode_data: []const u8, case_
 
     var classes: std.ArrayList(ClassRange) = .empty;
     for (characters.items) |c| {
-        if (c.class == 0) continue;
+        if (!hasClass(c)) continue;
         if (classes.items.len != 0) {
             const prev = &classes.items[classes.items.len - 1];
             if (prev.last == c.cp) return error.BadUnicodeData;
@@ -319,8 +328,8 @@ pub fn writeTables(arena: Allocator, w: *Writer, unicode_data: []const u8, case_
         \\}};
         \\
         \\pub const CombiningClassRange = struct {{
-        \\    first: u21,
-        \\    last: u21,
+        \\    first: u16,
+        \\    last: u16,
         \\    /// Canonical combining class of every character in the range.
         \\    class: u8,
         \\}};
@@ -375,7 +384,8 @@ pub fn writeTables(arena: Allocator, w: *Writer, unicode_data: []const u8, case_
     try w.writeAll(
         \\};
         \\
-        \\/// Every character with a non-zero canonical combining class, sorted.
+        \\/// Every character of the Basic Multilingual Plane with a non-zero canonical
+        \\/// combining class, sorted. HFS Plus gives all other characters class zero.
         \\pub const combining_classes = [_]CombiningClassRange{
         \\
     );
@@ -472,6 +482,7 @@ test "trimming keeps combining marks and decompositions outside the excluded ran
         \\212B;ANGSTROM SIGN;So;0;L;00C5;;;;N;ANGSTROM UNIT;;;00E5;
         \\F900;CJK COMPATIBILITY IDEOGRAPH-F900;Lo;0;L;8C48;;;;N;;;;;
         \\2F800;CJK COMPATIBILITY IDEOGRAPH-2F800;Lo;0;L;4E3D;;;;N;;;;;
+        \\1D165;MUSICAL SYMBOL COMBINING STEM;Mc;216;L;;;;;N;;;;;
         \\
     )});
     defer testing.allocator.free(trimmed);
@@ -501,6 +512,7 @@ test "tables hold full decompositions, merged class ranges and the case folds" {
             \\0340;COMBINING GRAVE TONE MARK;Mn;230;NSM;0300;;;;N;;;;;
             \\212B;ANGSTROM SIGN;So;0;L;00C5;;;;N;ANGSTROM UNIT;;;00E5;
             \\1D15E;MUSICAL SYMBOL HALF NOTE;So;0;L;1D157 1D165;;;;N;;;;;
+            \\1D165;MUSICAL SYMBOL COMBINING STEM;Mc;216;L;;;;;N;;;;;
             \\
         ),
         @as([]const u8,
@@ -531,6 +543,8 @@ test "tables hold full decompositions, merged class ranges and the case folds" {
     // U+212B and U+1D15E are in excluded ranges, so they have no entries.
     try testing.expect(std.mem.find(u8, tables, "0x212B") == null);
     try testing.expect(std.mem.find(u8, tables, "0x1D15E") == null);
+    // U+1D165 is outside the BMP, so its combining class is left out.
+    try testing.expect(std.mem.find(u8, tables, "0x1D165") == null);
 }
 
 test "a decomposition that refers to itself is rejected" {
