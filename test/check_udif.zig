@@ -153,8 +153,15 @@ fn checkWithHdiutil(ctx: *Context) !void {
     try Io.Dir.cwd().createDirPath(ctx.io, try ctx.path("src"));
     try ctx.writeFile("src/hello.txt", sample_text);
 
-    try describeReference(ctx);
+    // Carry on after a reference failure so one run gathers all the
+    // evidence, then fail at the end.
+    const reference = describeReference(ctx);
+    defer reference catch |err| std.debug.print("check-udif: reading hdiutil's own images failed: {t}\n", .{err});
+    try checkMacpackImage(ctx);
+    try reference;
+}
 
+fn checkMacpackImage(ctx: *Context) !void {
     // A raw HFS+ volume with no partition map. UDTO output is raw sectors.
     try ctx.remove("volume.cdr");
     _ = try ctx.run(&.{
@@ -183,6 +190,7 @@ fn describeReference(ctx: *Context) !void {
         .{ .name = "hdiutil-default", .layout = null },
         .{ .name = "hdiutil-none", .layout = "NONE" },
     };
+    var result: anyerror!void = {};
     for (variants) |v| {
         const file = try std.fmt.allocPrint(ctx.arena, "{s}.dmg", .{v.name});
         try ctx.remove(file);
@@ -191,8 +199,12 @@ fn describeReference(ctx: *Context) !void {
         if (v.layout) |l| try argv.appendSlice(ctx.arena, &.{ "-layout", l });
         try argv.append(ctx.arena, v.name);
         _ = try ctx.run(argv.items);
-        try describe(ctx, file, try ctx.readFile(file));
+        describe(ctx, file, try ctx.readFile(file)) catch |err| {
+            std.debug.print("check-udif: {s}: {t}\n", .{ file, err });
+            result = err;
+        };
     }
+    return result;
 }
 
 /// Print an image's trailer and block tables, then hdiutil's view of it.
@@ -242,15 +254,23 @@ fn describe(ctx: *Context, file: []const u8, image: []const u8) !void {
     const plst = try r.parseEntries(ctx.gpa, xml, "plst");
     defer r.freeEntries(ctx.gpa, plst);
     for (plst) |e| {
-        const nonzero = std.mem.indexOfNone(u8, e.data, &.{0});
-        std.debug.print("plst ID {s} Attributes {s} Name \"{s}\": {d} bytes, first non-zero byte at {?d}\n", .{ e.id, e.attributes, e.name, e.data.len, nonzero });
+        std.debug.print("plst ID {s} Attributes {s} Name \"{s}\": {d} bytes\n", .{ e.id, e.attributes, e.name, e.data.len });
+        // Print each 16-byte row that is not all zero.
+        var off: usize = 0;
+        while (off < e.data.len) : (off += 16) {
+            const row = e.data[off..@min(off + 16, e.data.len)];
+            if (std.mem.allEqual(u8, row, 0)) continue;
+            std.debug.print("  {x:0>4}: {x}\n", .{ off, row });
+        }
     }
-
-    const raw = try r.extract(ctx.gpa, image);
-    defer ctx.gpa.free(raw);
-    std.debug.print("macpack's reader expanded {d} bytes and every checksum matched\n", .{raw.len});
+    // Small property lists are printed whole.
+    if (xml.len <= 4096) std.debug.print("{s}\n", .{xml});
 
     _ = try ctx.run(&.{ "hdiutil", "imageinfo", file });
     // Evidence only: older and newer hdiutil differ in whether pmap exists.
     _ = ctx.run(&.{ "hdiutil", "pmap", file }) catch {};
+
+    const raw = try r.extract(ctx.gpa, image);
+    defer ctx.gpa.free(raw);
+    std.debug.print("macpack's reader expanded {d} bytes and every checksum matched\n", .{raw.len});
 }
