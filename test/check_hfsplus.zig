@@ -15,6 +15,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const hfsplus = @import("macpack").hfsplus;
+const unicode = @import("macpack").unicode;
 const Tree = hfsplus.Tree;
 
 const Error = error{CheckFailed} || std.mem.Allocator.Error;
@@ -31,17 +32,45 @@ const Fidelity = union(enum) {
 
 const SevenZip = struct {
     image: []const u8,
+    /// The volume name as stored. See `storedName`.
     volume_name: []const u8,
     /// The `Mode` that `7z l -slt` gives for each path in the image, such
     /// as "drwxr-xr-x".
     modes: std.StringHashMapUnmanaged([]const u8),
 
-    /// Paths in the image start with the volume name.
-    fn pathOf(z: *const SevenZip, arena: std.mem.Allocator, tree_path: []const u8) ![]const u8 {
-        if (tree_path.len == 0) return z.volume_name;
-        return std.fmt.allocPrint(arena, "{s}/{s}", .{ z.volume_name, tree_path });
+    /// The path 7-Zip gives a tree entry: the volume name, then the stored
+    /// name of each folder down to the entry.
+    ///
+    /// A slash stored in the entry's own name comes out differently from
+    /// one 7-Zip to the next: p7zip 17 prints it as it is, 7-Zip 23 prints
+    /// an underscore. The spelling that the listing has is the one returned.
+    fn pathOf(z: *const SevenZip, arena: std.mem.Allocator, tree: *const Tree, index: u32) ![]const u8 {
+        if (index == 0) return z.volume_name;
+        var folder: []const u8 = z.volume_name;
+        const parent = tree.nodes.items[index].parent;
+        if (parent != .root) folder = try z.pathOf(arena, tree, @backingInt(parent));
+
+        const name = try storedName(arena, tree.nodes.items[index].name);
+        const as_stored = try std.fmt.allocPrint(arena, "{s}/{s}", .{ folder, name });
+        if (z.modes.contains(as_stored) or std.mem.indexOfScalar(u8, name, '/') == null) return as_stored;
+        const underscored = try arena.dupe(u8, name);
+        std.mem.replaceScalar(u8, underscored, '/', '_');
+        return std.fmt.allocPrint(arena, "{s}/{s}", .{ folder, underscored });
     }
 };
+
+/// A name as the volume stores it, written back out as UTF-8: decomposed,
+/// and with any ':' turned into '/'. This is the form 7-Zip prints and
+/// extracts, and the form macOS lists.
+fn storedName(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    return std.unicode.utf16LeToUtf8Alloc(arena, try unicode.hfsName(arena, name));
+}
+
+/// The key that tells whether two spellings are the same stored name: the
+/// bytes of the stored UTF-16 units.
+fn nameKey(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    return std.mem.sliceAsBytes(try unicode.hfsName(arena, name));
+}
 
 const Check = struct {
     io: std.Io,
@@ -91,7 +120,7 @@ fn run(c: Check) !void {
     // The same tree with the smallest block size, which changes how many
     // blocks the volume headers take, and with some free space.
     _ = try verify(c, "sample-512", &sample, .{
-        .volume_name = "Sample 512",
+        .volume_name = "Sample 512 \u{e9}t\u{e9}", // été, stored decomposed
         .block_size = 512,
         .slack = 300 * 1024,
         .timestamp = 1_796_169_600, // 2026-12-02 UTC
@@ -128,6 +157,18 @@ fn run(c: Check) !void {
         }
         std.debug.print("check-hfsplus: case clash refused, as it must be: {s}\n", .{path});
     }
+
+    // The same for two spellings of one name: "Été" precomposed in upper
+    // case, and "été" decomposed in lower case.
+    var respelled: Tree = try .init(c.arena);
+    _ = try respelled.addFile(.root, "\u{c9}t\u{e9}", .{ .bytes = "" }, .file);
+    _ = try respelled.addFile(.root, "e\u{301}te\u{301}", .{ .bytes = "" }, .file);
+    if (hfsplus.Volume.init(c.arena, c.io, &respelled, .{})) |_| {
+        return fail("two spellings of one name were accepted in one folder", .{});
+    } else |err| {
+        if (err != error.DuplicateName) return fail("expected DuplicateName for two spellings, got {t}", .{err});
+        std.debug.print("check-hfsplus: two spellings of one name refused, as they must be\n", .{});
+    }
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) error{CheckFailed} {
@@ -142,6 +183,14 @@ fn noise(arena: std.mem.Allocator, len: usize, seed: u64) ![]u8 {
     prng.random().bytes(bytes);
     return bytes;
 }
+
+// Non-ASCII names in the sample tree, written precomposed.
+const sample_french = "Sample.app/Contents/Resources/fr.lproj";
+const sample_cafe = "Caf\u{e9} cr\u{e8}me.strings"; // Café crème
+const sample_hangul = "Sample.app/Contents/Resources/\u{d55c}\u{ae00}"; // 한글
+const sample_hello = "\u{c548}\u{b155}.txt"; // 안녕
+const sample_emoji = "\u{1f600} \u{65e5}\u{672c}\u{8a9e}.txt"; // an emoji, then 日本語
+const sample_colon = "12:02 notes.txt";
 
 fn makeSampleDir(c: Check) !void {
     const io = c.io;
@@ -165,6 +214,18 @@ fn makeSampleDir(c: Check) !void {
         .data = try noise(c.arena, 4096, 2),
     });
     try dir.writeFile(io, .{ .sub_path = "README.txt", .data = "Drag Sample to Applications.\n" });
+
+    // Names that HFS+ stores in another form than they are written here.
+    // Precomposed accents are stored decomposed.
+    try dir.createDirPath(io, sample_french);
+    try dir.writeFile(io, .{ .sub_path = sample_french ++ "/" ++ sample_cafe, .data = "\"Coffee\" = \"Caf\u{e9}\";\n" });
+    // Hangul syllables are stored as conjoining jamos.
+    try dir.createDirPath(io, sample_hangul);
+    try dir.writeFile(io, .{ .sub_path = sample_hangul ++ "/" ++ sample_hello, .data = "\u{c548}\u{b155}\n" });
+    // An emoji is a surrogate pair. The kanji after it stay as they are.
+    try dir.writeFile(io, .{ .sub_path = sample_emoji, .data = "\u{1f600}\n" });
+    // A colon is stored as a slash.
+    try dir.writeFile(io, .{ .sub_path = sample_colon, .data = "A colon here is a slash in the Finder.\n" });
     try dir.symLink(io, "/Applications", "Applications", .{ .is_directory = true });
     try dir.symLink(io, "MacOS/sample", "Sample.app/Contents/Current", .{});
 
@@ -181,6 +242,12 @@ fn makeSampleDir(c: Check) !void {
         .{ "Sample.app/Contents/Resources/empty.txt", 0o600 },
         .{ "Sample.app/Contents/Resources/read-only.dat", 0o444 },
         .{ "README.txt", 0o664 },
+        .{ sample_french, 0o755 },
+        .{ sample_french ++ "/" ++ sample_cafe, 0o644 },
+        .{ sample_hangul, 0o755 },
+        .{ sample_hangul ++ "/" ++ sample_hello, 0o640 },
+        .{ sample_emoji, 0o644 },
+        .{ sample_colon, 0o644 },
     };
     for (modes) |entry| try dir.setFilePermissions(io, entry[0], .fromMode(entry[1]), .{});
     try c.out.setFilePermissions(io, "sample-src", .fromMode(0o755), .{});
@@ -228,17 +295,64 @@ fn largeTree(arena: std.mem.Allocator, with_case_clash: bool) !Tree {
             _ = try tree.addFile(parent, "ReadMe.TXT", .{ .bytes = "clash\n" }, .file);
         }
     }
+
+    // Names from several scripts in one folder, in both cases. The catalog
+    // orders them by Apple's own case folding of the decomposed form, which
+    // fsck checks key by key.
+    const world = try tree.addDir(.root, "\u{c5}ngstr\u{f6}m", .dir); // Ångström
+    const names = [_][]const u8{
+        "zebra.txt",
+        "\u{3a9}mega.txt", // Greek capital omega
+        "\u{3b1}lpha.txt", // Greek small alpha
+        "\u{416}uk.txt", // Cyrillic capital zhe
+        "\u{434}a.txt", // Cyrillic small de
+        "\u{e9}clair.txt", // é
+        "Eclair.txt",
+        "\u{c9}t\u{e9}.txt", // Été
+        "stra\u{df}e.txt", // ß
+        "\u{1ea5}.txt", // a with circumflex and acute: two marks
+        "\u{d55c}\u{ae00}.txt", // Hangul
+        "\u{65e5}\u{672c}\u{8a9e}.txt", // kanji
+        "\u{1f600}.txt", // outside the Basic Multilingual Plane
+        "\u{2126}.txt", // ohm sign, which HFS+ leaves composed
+        "na\u{ef}ve:colon.txt", // ï, and a colon stored as a slash
+    };
+    for (names, 0..) |name, i| {
+        _ = try tree.addFile(world, name, .{ .bytes = try noise(arena, 100 + i, 900 + i) }, .file);
+    }
     return tree;
 }
 
-/// Characters for random names. Left out: '/' and NUL, which no name can
-/// hold, ':', which HFS+ stores as '/', and the characters that 7-Zip or a
-/// shell-minded tool might treat as a wildcard, a quote or a separator.
+/// ASCII characters for random names. Left out: '/' and NUL, which no name
+/// can hold, ':', which HFS+ stores as '/', and the characters that 7-Zip
+/// or a shell-minded tool might treat as a wildcard, a quote or a separator.
 const name_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 !#$%&'()+,-.;=@[]^_`{}~";
 
+/// Other characters for random names, chosen to exercise every rule of
+/// HFS+ name storage and ordering.
+const name_code_points = latin ++ marks ++ greek_and_cyrillic ++ hangul ++ others;
+
+/// Latin letters with accents, in both cases, stored decomposed. The last
+/// two carry two marks each.
+const latin = [_]u21{ 0xe9, 0xc9, 0xe8, 0xfc, 0xdc, 0xf1, 0xd1, 0xe7, 0xdf, 0xf8, 0xd8, 0xe5, 0xc5, 0x1ea5, 0x01d5 };
+/// Combining marks on their own, of different combining classes, so that
+/// some sequences need reordering.
+const marks = [_]u21{ 0x301, 0x308, 0x323, 0x327 };
+const greek_and_cyrillic = [_]u21{ 0x3b1, 0x391, 0x3c9, 0x3a9, 0x3ac, 0x436, 0x416, 0x44f, 0x42f, 0x451, 0x419 };
+/// Syllables, which become two or three jamos each.
+const hangul = [_]u21{ 0xd55c, 0xae00, 0xac00 };
+const others = [_]u21{
+    0x65e5, 0x672c, // kanji
+    0x2126, 0x212b, 0xf900, // left composed: U+2000..U+2FFF and U+F900..U+FAFF
+    0xfb01, // a ligature with no canonical decomposition
+    0x200c, // zero width non-joiner, which the name order ignores
+    0x1f600, // outside the Basic Multilingual Plane
+};
+
 /// 3000 files with random names and sizes in 60 folders, some of them
-/// nested, from a fixed seed. One file in five has a name of 200 to 255
-/// characters.
+/// nested, from a fixed seed. One file in five has an ASCII name of 200 to
+/// 255 characters. The rest have up to 40 characters, a fifth of them not
+/// ASCII.
 fn randomTree(arena: std.mem.Allocator) !Tree {
     var tree: Tree = try .init(arena);
     var prng: std.Random.DefaultPrng = .init(0x6d61_6370_6163_6b00);
@@ -246,34 +360,54 @@ fn randomTree(arena: std.mem.Allocator) !Tree {
 
     var folders: std.ArrayList(Tree.Id) = .empty;
     try folders.append(arena, .root);
-    // Names already taken in each folder, folded to lower case, so that no
-    // two entries of a folder differ only in case.
-    var taken: std.StringHashMapUnmanaged(void) = .empty;
+    // The stored names already in each folder, so that no two entries of a
+    // folder are the same name to HFS+.
+    var taken: std.ArrayList(std.ArrayList([]const u16)) = .empty;
+    try taken.append(arena, .empty);
 
     var made: usize = 0;
     while (made < 3060) {
-        const parent = folders.items[random.uintLessThan(usize, folders.items.len)];
-        const len: usize = if (random.uintLessThan(u8, 5) == 0)
-            random.intRangeAtMost(usize, 200, 255)
-        else
-            random.intRangeAtMost(usize, 1, 40);
-        const name = try arena.alloc(u8, len);
-        for (name) |*ch| ch.* = name_alphabet[random.uintLessThan(usize, name_alphabet.len)];
+        const folder = random.uintLessThan(usize, folders.items.len);
+        const long = random.uintLessThan(u8, 5) == 0;
+        const len = if (long) random.intRangeAtMost(usize, 200, 255) else random.intRangeAtMost(usize, 1, 40);
+
+        var name: std.ArrayList(u8) = .empty;
+        for (0..len) |_| {
+            if (long or random.uintLessThan(u8, 5) != 0) {
+                try name.append(arena, name_alphabet[random.uintLessThan(usize, name_alphabet.len)]);
+            } else {
+                var utf8: [4]u8 = undefined;
+                const code_point = name_code_points[random.uintLessThan(usize, name_code_points.len)];
+                try name.appendSlice(arena, utf8[0..try std.unicode.utf8Encode(code_point, &utf8)]);
+            }
+        }
         // 7-Zip tidies names that start or end with a space or a dot when
         // it extracts them, so such names cannot be compared.
-        if (std.mem.indexOfScalar(u8, " .", name[0]) != null) continue;
-        if (std.mem.indexOfScalar(u8, " .", name[len - 1]) != null) continue;
+        if (std.mem.indexOfScalar(u8, " .", name.items[0]) != null) continue;
+        if (std.mem.indexOfScalar(u8, " .", name.items[name.items.len - 1]) != null) continue;
 
-        const key = try std.fmt.allocPrint(arena, "{d}/{s}", .{ @backingInt(parent), name });
-        _ = std.ascii.lowerString(key, key);
-        if (taken.contains(key)) continue;
-        try taken.put(arena, key, {});
+        // The stored form must fit an HFS+ name, and must fit the 255 bytes
+        // that a Linux file system gives the extracted name.
+        const units = unicode.hfsName(arena, name.items) catch |err| switch (err) {
+            error.NameTooLong => continue,
+            else => |e| return e,
+        };
+        if ((try std.unicode.utf16LeToUtf8Alloc(arena, units)).len > 255) continue;
+        // A name made only of ignored characters is the empty name, which
+        // belongs to the folder's thread record.
+        if (unicode.compareNames(units, &.{}) == .eq) continue;
+        const clashes = for (taken.items[folder].items) |other| {
+            if (unicode.compareNames(units, other) == .eq) break true;
+        } else false;
+        if (clashes) continue;
+        try taken.items[folder].append(arena, units);
 
         if (made % 51 == 0) {
-            try folders.append(arena, try tree.addDir(parent, name, .dir));
+            try folders.append(arena, try tree.addDir(folders.items[folder], name.items, .dir));
+            try taken.append(arena, .empty);
         } else {
             const bytes = try noise(arena, random.uintLessThan(usize, 300), made);
-            _ = try tree.addFile(parent, name, .{ .bytes = bytes }, if (made % 2 == 0) .file else .executable);
+            _ = try tree.addFile(folders.items[folder], name.items, .{ .bytes = bytes }, if (made % 2 == 0) .file else .executable);
         }
         made += 1;
     }
@@ -334,20 +468,22 @@ fn verifyOnLinux(
 
     // The technical listing gives the mode of every entry.
     const listing = try runTool(c, &.{ "7z", "l", "-slt", image }, "p7zip-full");
-    var seven_zip: SevenZip = .{ .image = image, .volume_name = volume_name, .modes = .empty };
+    var seven_zip: SevenZip = .{ .image = image, .volume_name = try storedName(c.arena, volume_name), .modes = .empty };
     try parseListing(c, listing.stdout, &seven_zip.modes);
 
-    // Extract everything but the links. 7-Zip 23 refuses to create a link
-    // to an absolute path, and p7zip 17 writes links out as plain files.
-    // Each link's target is read with `7z e -so` during the comparison.
+    // Extract everything but the links and the names with a colon. 7-Zip 23
+    // refuses to create a link to an absolute path, and p7zip 17 writes
+    // links out as plain files. A colon is stored as a slash, which p7zip 17
+    // takes for a folder and 7-Zip 23 renames. Each of these is read with
+    // `7z e -so` during the comparison.
     const extracted = name ++ "-extracted";
     try c.out.deleteTree(c.io, extracted);
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(c.arena, &.{ "7z", "x", "-y" });
     try argv.append(c.arena, try std.fmt.allocPrint(c.arena, "-o{s}/{s}", .{ c.out_path, extracted }));
     for (tree.nodes.items, 0..) |node, i| {
-        if (node.kind != .symlink) continue;
-        const path = try seven_zip.pathOf(c.arena, try tree.pathAlloc(c.arena, @fromBackingInt(@intCast(i))));
+        if (!readFromImage(node)) continue;
+        const path = try seven_zip.pathOf(c.arena, tree, @intCast(i));
         try argv.append(c.arena, try std.fmt.allocPrint(c.arena, "-x!{s}", .{path}));
     }
     try argv.append(c.arena, image);
@@ -360,12 +496,18 @@ fn verifyOnLinux(
     var it = top.iterate();
     while (try it.next(c.io)) |_| top_entries += 1;
     if (top_entries != 1) return fail("{s}: 7z extracted {d} top-level entries, expected 1", .{ name, top_entries });
-    var dir = top.openDir(c.io, volume_name, .{ .iterate = true }) catch |err|
-        return fail("{s}: 7z did not extract a folder named '{s}': {t}", .{ name, volume_name, err });
+    var dir = top.openDir(c.io, seven_zip.volume_name, .{ .iterate = true }) catch |err|
+        return fail("{s}: 7z did not extract a folder named '{s}': {t}", .{ name, seven_zip.volume_name, err });
     defer dir.close(c.io);
 
     try expectHolds(c, dir, tree, .{ .extracted = seven_zip });
     std.debug.print("check-hfsplus: {s}: fsck.hfsplus clean, 7z listing and extraction match\n", .{name});
+}
+
+/// Whether 7-Zip cannot extract an entry as it is on the volume, so that
+/// the check reads its data fork from the image instead.
+fn readFromImage(node: Tree.Node) bool {
+    return node.kind == .symlink or std.mem.indexOfScalar(u8, node.name, ':') != null;
 }
 
 /// Collect `Path` and `Mode` from the entries of a `7z l -slt` listing.
@@ -490,33 +632,52 @@ fn expectDirHolds(
 ) anyerror!void {
     const io = c.io;
 
-    var found: std.StringHashMapUnmanaged(void) = .empty;
+    // What is in the folder, keyed by stored name. The names read back are
+    // decomposed, so they can differ byte for byte from the names that went
+    // in and still be the same names.
+    var found: std.StringHashMapUnmanaged([]const u8) = .empty;
     var it = dir.iterate();
-    while (try it.next(io)) |entry| try found.put(c.arena, try c.arena.dupe(u8, entry.name), {});
+    while (try it.next(io)) |entry| {
+        const listed = try c.arena.dupe(u8, entry.name);
+        try found.put(c.arena, try nameKey(c.arena, listed), listed);
+    }
 
     for (children[index].items) |child| {
         const node = tree.nodes.items[child];
         const path = try tree.pathAlloc(c.arena, @fromBackingInt(@intCast(child)));
 
-        // Links were left out of the extraction. Read the target from the
-        // image instead: the data fork of a link is its target.
-        if (fidelity == .extracted and node.kind == .symlink) {
-            if (found.contains(node.name)) return fail("{s}: extracted, though links were excluded", .{path});
-            const in_image = try fidelity.extracted.pathOf(c.arena, path);
+        // Links and names with a colon were left out of the extraction.
+        // Read the data fork from the image instead. For a link, that is
+        // its target.
+        if (fidelity == .extracted and readFromImage(node)) {
+            if (found.contains(try nameKey(c.arena, node.name))) {
+                return fail("{s}: extracted, though it was excluded", .{path});
+            }
+            const want = switch (node.kind) {
+                .dir => return fail("{s}: this check cannot read a folder with a colon back through 7z", .{path}),
+                .symlink => |target| target,
+                .file => |source| switch (source) {
+                    .bytes => |bytes| bytes,
+                    .path => |p| try p.dir.readFileAlloc(io, p.sub_path, c.arena, .unlimited),
+                },
+            };
+            const in_image = try fidelity.extracted.pathOf(c.arena, tree, child);
             const data = try runTool(c, &.{ "7z", "e", "-so", fidelity.extracted.image, in_image }, "p7zip-full");
-            if (!std.mem.eql(u8, node.kind.symlink, data.stdout)) {
-                return fail("{s}: link data '{s}', expected '{s}'", .{ path, data.stdout, node.kind.symlink });
+            if (!std.mem.eql(u8, want, data.stdout)) {
+                return fail("{s}: 7z read {d} bytes from the image that are not the {d} expected", .{ path, data.stdout.len, want.len });
             }
             try expectMode(c, tree, child, null, fidelity);
             continue;
         }
 
-        if (!found.remove(node.name)) return fail("{s}: missing", .{path});
-        const stat = try dir.statFile(io, node.name, .{ .follow_symlinks = false });
+        // From here on, use the name as the folder lists it.
+        const listed = (found.fetchRemove(try nameKey(c.arena, node.name)) orelse
+            return fail("{s}: missing", .{path})).value;
+        const stat = try dir.statFile(io, listed, .{ .follow_symlinks = false });
         switch (node.kind) {
             .dir => {
                 if (stat.kind != .directory) return fail("{s}: expected a folder, found {t}", .{ path, stat.kind });
-                var sub = try dir.openDir(io, node.name, .{ .iterate = true, .follow_symlinks = false });
+                var sub = try dir.openDir(io, listed, .{ .iterate = true, .follow_symlinks = false });
                 defer sub.close(io);
                 try expectDirHolds(c, sub, tree, children, child, fidelity);
             },
@@ -526,7 +687,7 @@ fn expectDirHolds(
                     .bytes => |bytes| bytes,
                     .path => |p| try p.dir.readFileAlloc(io, p.sub_path, c.arena, .unlimited),
                 };
-                const got = try dir.readFileAlloc(io, node.name, c.arena, .unlimited);
+                const got = try dir.readFileAlloc(io, listed, c.arena, .unlimited);
                 if (!std.mem.eql(u8, want, got)) {
                     return fail("{s}: contents differ ({d} bytes expected, {d} found)", .{ path, want.len, got.len });
                 }
@@ -537,7 +698,7 @@ fn expectDirHolds(
             .symlink => |target| {
                 if (stat.kind != .sym_link) return fail("{s}: expected a link, found {t}", .{ path, stat.kind });
                 var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                const got = buf[0..try dir.readLink(io, node.name, &buf)];
+                const got = buf[0..try dir.readLink(io, listed, &buf)];
                 if (!std.mem.eql(u8, target, got)) {
                     return fail("{s}: link to '{s}', expected '{s}'", .{ path, got, target });
                 }
@@ -548,7 +709,7 @@ fn expectDirHolds(
 
     if (found.count() != 0) {
         const here = try tree.pathAlloc(c.arena, @fromBackingInt(@intCast(index)));
-        var extra = found.keyIterator();
+        var extra = found.valueIterator();
         while (extra.next()) |name| std.debug.print("check-hfsplus: {s}/{s}: not in the tree\n", .{ here, name.* });
         return error.CheckFailed;
     }
@@ -567,7 +728,7 @@ fn expectMode(c: Check, tree: *const Tree, index: u32, stat: ?std.Io.File.Stat, 
         },
         .extracted => |seven_zip| {
             const want = modeString(node.kind, node.attrs.mode);
-            const got = seven_zip.modes.get(try seven_zip.pathOf(c.arena, path)) orelse
+            const got = seven_zip.modes.get(try seven_zip.pathOf(c.arena, tree, index)) orelse
                 return fail("{s}: not in the 7z listing", .{shown});
             if (!std.mem.eql(u8, &want, got)) return fail("{s}: 7z lists mode {s}, expected {s}", .{ shown, got, &want });
         },

@@ -56,7 +56,7 @@ try hfsplus.write(gpa, io, writer, &tree, .{ .volume_name = "UTCBar" });
 
 `hfsplus.Tree.fromDir` loads a directory from disk instead, sorted by name and without following symbolic links. The volume is plain HFS+: case-insensitive, no journal, 4 KiB blocks by default, and exactly as large as its contents unless you ask for free space. The same tree always gives the same bytes. Every date defaults to 2001-01-01 UTC and every owner to user 99, which macOS shows as whoever is looking.
 
-Two names in one folder that differ only in case are an error, because the volume could hold only one of them. Names are ASCII only for now. There are no resource forks, hard links or extended attributes.
+Names are stored the way HFS+ keeps them: decomposed, and with a `:` stored as `/`. Two names in one folder that HFS+ would treat as the same name are an error, because the volume could hold only one of them. That covers names that differ only in case, and two spellings of one name, such as a precomposed and a decomposed "é". There are no resource forks, hard links or extended attributes.
 
 `zig build check-hfsplus` writes sample volumes and has real tools judge them. On Linux it needs `fsck.hfsplus` (from hfsprogs, a build that accepts image files) and `7z`. On macOS it uses `hdiutil`, `fsck_hfs` and a read-only mount.
 

@@ -577,6 +577,17 @@ test "a large tree splits the catalog across leaves under an index node" {
     try testing.expect(parsed.catalog.leaf_nodes > 20);
     try testing.expectEqual(@as(u32, 1), parsed.catalog.index_nodes);
     try testing.expectEqual(@as(u32, 2 * 1241), parsed.catalog.leaf_records);
+
+    // Spot checks against literals. `expectHolds` reads the expected bytes
+    // back out of the tree, so on its own it cannot tell when the tree
+    // itself holds the wrong bytes.
+    const first = parsed.find(2, "Folder-0").?;
+    try testing.expectEqualStrings("macp", parsed.find(first.cnid, "File-4").?.data);
+    try testing.expectEqualStrings("", parsed.find(first.cnid, "File-0").?.data);
+    // Folder-9 is nested in Folder-8, which starts a new chain in the root.
+    const nested = parsed.find(parsed.find(2, "Folder-8").?.cnid, "Folder-9").?;
+    try testing.expectEqualStrings("macpa", parsed.find(nested.cnid, "file-3").?.data);
+    try testing.expectEqualStrings("m", parsed.find(nested.cnid, "file-27").?.data);
 }
 
 test "long names push the catalog to a second index level" {
@@ -592,6 +603,167 @@ test "long names push the catalog to a second index level" {
     try expectHolds(&parsed, &tree, "Untitled");
     try testing.expectEqual(@as(u16, 3), parsed.catalog.depth);
     try testing.expect(parsed.catalog.index_nodes > 2);
+
+    // A literal spot check, as in the test above.
+    var folder_buf: [255]u8 = undefined;
+    var file_buf: [255]u8 = undefined;
+    const folder = parsed.find(2, try paddedName(&folder_buf, "Folder", 0, 255)).?;
+    try testing.expectEqualStrings("ma", parsed.find(folder.cnid, try paddedName(&file_buf, "File", 2, 255)).?.data);
+    try testing.expectEqualStrings("macpac", parsed.find(folder.cnid, try paddedName(&file_buf, "file", 27, 255)).?.data);
+}
+
+test "a name is stored decomposed, whichever form it was given in" {
+    var tree: Tree = try .init(gpa);
+    defer tree.deinit();
+    // "café.txt" with a precomposed é (U+00E9).
+    _ = try tree.addFile(.root, "caf\u{e9}.txt", .{ .bytes = "coffee" }, .file);
+    // Hangul syllables become conjoining jamos.
+    _ = try tree.addDir(.root, "\u{d55c}\u{ae00}", .dir);
+    // A character outside the Basic Multilingual Plane is a surrogate pair.
+    _ = try tree.addFile(.root, "\u{1f600}", .{ .bytes = "grin" }, .file);
+    const image = try build(&tree, .{});
+    defer gpa.free(image);
+
+    var parsed = try parse(image);
+    defer parsed.deinit();
+    try expectHolds(&parsed, &tree, "Untitled");
+
+    const cafe = parsed.find(2, "caf\u{e9}.txt").?;
+    try testing.expectEqualSlices(u16, &.{ 'c', 'a', 'f', 'e', 0x0301, '.', 't', 'x', 't' }, cafe.units);
+    try testing.expectEqualStrings("coffee", cafe.data);
+    // The decomposed spelling and another case find the same file.
+    try testing.expectEqual(cafe, parsed.find(2, "cafe\u{301}.txt").?);
+    try testing.expectEqual(cafe, parsed.find(2, "CAF\u{c9}.TXT").?);
+
+    const hangul = parsed.find(2, "\u{d55c}\u{ae00}").?;
+    try testing.expectEqualSlices(u16, &.{ 0x1112, 0x1161, 0x11ab, 0x1100, 0x1173, 0x11af }, hangul.units);
+    try testing.expectEqualSlices(u16, &.{ 0xd83d, 0xde00 }, parsed.find(2, "\u{1f600}").?.units);
+
+    // The catalog key of the Hangul folder, byte for byte: key length,
+    // parent ID 2, six units.
+    const key = [_]u8{ 0, 18, 0, 0, 0, 2, 0, 6, 0x11, 0x12, 0x11, 0x61, 0x11, 0xab, 0x11, 0x00, 0x11, 0x73, 0x11, 0xaf };
+    try testing.expect(std.mem.indexOf(u8, image, &key) != null);
+}
+
+test "precomposed and decomposed spellings of a name are duplicates" {
+    var tree: Tree = try .init(gpa);
+    defer tree.deinit();
+    _ = try tree.addFile(.root, "caf\u{e9}", .{ .bytes = "precomposed" }, .file);
+    const clash = try tree.addFile(.root, "cafe\u{301}", .{ .bytes = "decomposed" }, .file);
+    var diagnostic: hfsplus.Diagnostic = .{};
+    try testing.expectError(error.DuplicateName, build(&tree, .{ .diagnostic = &diagnostic }));
+    try testing.expectEqual(clash, diagnostic.node.?);
+}
+
+test "non-ASCII names that differ only in case cannot share a folder" {
+    // É and é, Greek Ω and ω, Cyrillic Ж and ж.
+    const pairs = [_][2][]const u8{
+        .{ "\u{c9}t\u{e9}", "\u{e9}t\u{e9}" },
+        .{ "\u{3a9}mega", "\u{3c9}MEGA" },
+        .{ "\u{416}", "\u{436}" },
+    };
+    for (pairs) |pair| {
+        var tree: Tree = try .init(gpa);
+        defer tree.deinit();
+        _ = try tree.addFile(.root, pair[0], .{ .bytes = "" }, .file);
+        const clash = try tree.addDir(.root, pair[1], .dir);
+        var diagnostic: hfsplus.Diagnostic = .{};
+        try testing.expectError(error.DuplicateName, build(&tree, .{ .diagnostic = &diagnostic }));
+        try testing.expectEqual(clash, diagnostic.node.?);
+    }
+}
+
+test "a colon in a name is stored as a slash" {
+    var tree: Tree = try .init(gpa);
+    defer tree.deinit();
+    // macOS shows a stored '/' as ':' in a POSIX path, so this is the
+    // file a Mac user sees as "12/02 notes" in the Finder.
+    _ = try tree.addFile(.root, "12:02 notes", .{ .bytes = "notes" }, .file);
+    const image = try build(&tree, .{});
+    defer gpa.free(image);
+
+    var parsed = try parse(image);
+    defer parsed.deinit();
+    try expectHolds(&parsed, &tree, "Untitled");
+    const notes = parsed.find(2, "12:02 notes").?;
+    try testing.expectEqualSlices(u16, &.{ '1', '2', '/', '0', '2', ' ', 'n', 'o', 't', 'e', 's' }, notes.units);
+}
+
+test "catalog keys with non-ASCII names are in HFS+ order" {
+    var tree: Tree = try .init(gpa);
+    defer tree.deinit();
+    const names = [_][]const u8{
+        "Zebra",
+        "\u{d55c}\u{ae00}", // Hangul
+        "\u{e9}clair", // éclair
+        "apple",
+        "\u{c5}ngstr\u{f6}m", // Ångström
+        "\u{436}uk", // Cyrillic
+        "\u{3a9}mega", // Greek
+    };
+    for (names) |name| _ = try tree.addFile(.root, name, .{ .bytes = name }, .file);
+    const image = try build(&tree, .{});
+    defer gpa.free(image);
+    var parsed = try parse(image);
+    defer parsed.deinit();
+    try expectHolds(&parsed, &tree, "Untitled");
+
+    // Names compare unit by unit after decomposition and case folding. Å
+    // is 'A' and a combining ring (U+030A), which sorts after the 'p' of
+    // "apple". é is 'e' and U+0301, so "éclair" sorts under 'e'. Greek
+    // (U+03xx), Cyrillic (U+04xx) and the Hangul jamos (U+11xx) follow in
+    // code order.
+    const want = [_][]const u8{
+        "Untitled",
+        "apple",
+        "A\u{30a}ngstro\u{308}m",
+        "e\u{301}clair",
+        "Zebra",
+        "\u{3a9}mega",
+        "\u{436}uk",
+        "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+    };
+    try testing.expectEqual(want.len, parsed.entries.len);
+    for (want, parsed.entries) |name, entry| try testing.expectEqualStrings(name, entry.name);
+}
+
+test "the volume name may be non-ASCII" {
+    var tree = try helloTree();
+    defer tree.deinit();
+    const image = try build(&tree, .{ .volume_name = "Caf\u{e9}" });
+    defer gpa.free(image);
+    var parsed = try parse(image);
+    defer parsed.deinit();
+    try expectHolds(&parsed, &tree, "Caf\u{e9}");
+    try testing.expectEqualSlices(u16, &.{ 'C', 'a', 'f', 'e', 0x0301 }, parsed.entries[0].units);
+}
+
+test "reports the entry whose name is not valid UTF-8" {
+    for ([_][]const u8{ "\xff\xfe", "half \xc3", "\u{fffe}" }) |name| {
+        var tree: Tree = try .init(gpa);
+        defer tree.deinit();
+        _ = try tree.addFile(.root, "fine", .{ .bytes = "" }, .file);
+        const bad = try tree.addFile(.root, name, .{ .bytes = "" }, .file);
+        var diagnostic: hfsplus.Diagnostic = .{};
+        try testing.expectError(error.InvalidUtf8, build(&tree, .{ .diagnostic = &diagnostic }));
+        try testing.expectEqual(bad, diagnostic.node.?);
+    }
+}
+
+test "a name is limited to 255 UTF-16 units after decomposition" {
+    var tree: Tree = try .init(gpa);
+    defer tree.deinit();
+    // Each precomposed é (two bytes of UTF-8) is two units once decomposed,
+    // so 127 of them and an 'x' make 255 units, and 128 make 256.
+    var too_long: [256]u8 = undefined;
+    for (0..128) |i| too_long[2 * i ..][0..2].* = "\u{e9}".*;
+    var fits = too_long;
+    fits[254] = 'x';
+    _ = try tree.addFile(.root, fits[0..255], .{ .bytes = "" }, .file);
+    const image = try build(&tree, .{});
+    gpa.free(image);
+    _ = try tree.addFile(.root, &too_long, .{ .bytes = "" }, .file);
+    try testing.expectError(error.NameTooLong, build(&tree, .{}));
 }
 
 test "every block size from 512 to 65536 gives a consistent volume" {
@@ -756,8 +928,10 @@ fn planOnce(allocator: std.mem.Allocator, tree: *const Tree) !void {
 
 const Entry = struct {
     parent: u32,
-    /// The catalog name, as ASCII.
+    /// The catalog name as stored, in UTF-8.
     name: []const u8,
+    /// The catalog name as stored: UTF-16 code units.
+    units: []const u16,
     cnid: u32,
     is_dir: bool,
     valence: u32,
@@ -779,7 +953,7 @@ const Thread = struct {
     cnid: u32,
     record_type: u16,
     parent: u32,
-    name: []const u8,
+    units: []const u16,
 };
 
 const Parsed = struct {
@@ -798,10 +972,13 @@ const Parsed = struct {
         parsed.arena.deinit();
     }
 
-    /// Look a name up as the file system would: without regard to case.
+    /// Look a name up as the file system would: by its stored form, without
+    /// regard to case.
     fn find(parsed: *const Parsed, parent: u32, name: []const u8) ?*const Entry {
+        var buf: [unicode.max_name_units]u16 = undefined;
+        const wanted = unicode.hfsNameBuf(&buf, name) catch return null;
         for (parsed.entries) |*entry| {
-            if (entry.parent == parent and std.ascii.eqlIgnoreCase(entry.name, name)) return entry;
+            if (entry.parent == parent and unicode.compareNames(entry.units, wanted) == .eq) return entry;
         }
         return null;
     }
@@ -841,16 +1018,11 @@ fn bytewise(_: void, a: []const u8, b: []const u8) std.math.Order {
     return std.mem.order(u8, a, b);
 }
 
-/// An HFSUniStr255 as ASCII.
-fn asciiName(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
-    const len = rd16(bytes, 0);
-    const name = try arena.alloc(u8, len);
-    for (name, 0..) |*c, i| {
-        const unit = rd16(bytes, 2 + 2 * i);
-        try testing.expect(unit < 0x80);
-        c.* = @intCast(unit);
-    }
-    return name;
+/// The code units of an HFSUniStr255.
+fn nameUnits(arena: std.mem.Allocator, bytes: []const u8) ![]const u16 {
+    const units = try arena.alloc(u16, rd16(bytes, 0));
+    for (units, 0..) |*unit, i| unit.* = rd16(bytes, 2 + 2 * i);
+    return units;
 }
 
 /// Read a volume image and check everything in it against everything else:
@@ -913,16 +1085,17 @@ fn parse(image: []const u8) !Parsed {
             const name_len = rd16(record, 6);
             try testing.expectEqual(@as(usize, 6 + 2 * @as(usize, name_len)), key_len);
             const parent = rd32(record, 2);
-            const name = try asciiName(arena, record[6..]);
+            const units = try nameUnits(arena, record[6..]);
             const data = record[2 + key_len ..];
             const record_type = rd16(data, 0);
             switch (record_type) {
                 1, 2 => {
-                    try testing.expect(name.len != 0);
+                    try testing.expect(units.len != 0);
                     try testing.expectEqual(@as(usize, if (record_type == 1) 88 else 248), data.len);
                     var entry: Entry = .{
                         .parent = parent,
-                        .name = name,
+                        .name = try std.unicode.utf16LeToUtf8Alloc(arena, units),
+                        .units = units,
                         .cnid = rd32(data, 8),
                         .is_dir = record_type == 1,
                         .valence = 0,
@@ -969,15 +1142,15 @@ fn parse(image: []const u8) !Parsed {
                     try entries.append(arena, entry);
                 },
                 3, 4 => {
-                    try testing.expectEqual(@as(usize, 0), name.len);
+                    try testing.expectEqual(@as(usize, 0), units.len);
                     try testing.expectEqual(@as(u16, 0), rd16(data, 2));
-                    const thread_name = try asciiName(arena, data[8..]);
-                    try testing.expectEqual(10 + 2 * thread_name.len, data.len);
+                    const thread_units = try nameUnits(arena, data[8..]);
+                    try testing.expectEqual(10 + 2 * thread_units.len, data.len);
                     try threads.append(arena, .{
                         .cnid = parent,
                         .record_type = record_type,
                         .parent = rd32(data, 4),
-                        .name = thread_name,
+                        .units = thread_units,
                     });
                 },
                 else => return error.UnknownCatalogRecord,
@@ -1001,7 +1174,7 @@ fn parse(image: []const u8) !Parsed {
             found += 1;
             try testing.expectEqual(@as(u16, if (entry.is_dir) 3 else 4), thread.record_type);
             try testing.expectEqual(entry.parent, thread.parent);
-            try testing.expectEqualStrings(entry.name, thread.name);
+            try testing.expectEqualSlices(u16, entry.units, thread.units);
         }
         try testing.expectEqual(@as(u32, 1), found);
 
@@ -1067,7 +1240,12 @@ fn expectHolds(parsed: *const Parsed, tree: *const Tree, volume_name: []const u8
         else
             parsed.find(cnids[@backingInt(node.parent)], node.name) orelse return error.EntryNotFound;
         cnids[i] = entry.cnid;
-        if (i != 0) try testing.expectEqualStrings(node.name, entry.name);
+        if (i != 0) {
+            // The stored name is the given one in the form HFS+ keeps.
+            const stored = try unicode.hfsName(gpa, node.name);
+            defer gpa.free(stored);
+            try testing.expectEqualSlices(u16, stored, entry.units);
+        }
         try testing.expectEqual(@as(u16, node.attrs.mode), entry.mode & 0o7777);
         try testing.expectEqual(node.attrs.uid, entry.uid);
         try testing.expectEqual(node.attrs.gid, entry.gid);
