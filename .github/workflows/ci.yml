@@ -27,7 +27,7 @@ jobs:
         with:
           version: 0.17.1
       - name: Check formatting
-        run: zig fmt --check build.zig src test
+        run: zig fmt --check build.zig src test tools
       - name: Unit tests
         run: zig build test --summary all
       - name: Build a sample universal binary
@@ -64,3 +64,6 @@ jobs:
       # with hdiutil. Also prints hdiutil's own UDZO layout as evidence.
       - name: Verify UDZO images with hdiutil
         run: zig build check-udif --summary all
+      # Compares name storage and ordering with an HFS+ volume made by hdiutil.
+      - name: Verify HFS+ file names
+        run: zig build check-hfs-names --summary all
