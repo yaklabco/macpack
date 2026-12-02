@@ -23,6 +23,22 @@ try macpack.fat.merge(writer, &.{ arm64_bytes, x86_64_bytes });
 
 The output matches `lipo -create` byte for byte. Slices are ordered by alignment, x86_64 first, and placed on 4 KiB or 16 KiB (arm64) boundaries.
 
+## Zip archives
+
+`zip.Writer` zips an app bundle for notarization upload or download, as `ditto -c -k` does:
+
+```zig
+const macpack = @import("macpack");
+var zw: macpack.zip.Writer = try .init(gpa, writer, .{});
+defer zw.deinit();
+try zw.addTree(io, std.Io.Dir.cwd(), "zig-out/UTCBar.app", "UTCBar.app");
+try zw.finish();
+```
+
+Symlinks stay symlinks and executables keep their execute bit, so `ditto -x -k`, Archive Utility and `unzip` restore a working bundle. The same tree gives the same bytes: every entry gets one timestamp, 1980-01-01 00:00 unless you set `Options.timestamp`. Archives past 65,534 entries or 4 GiB are rejected, since zip64 is not supported yet.
+
+`zig build check-zip` zips a sample app and checks it with `unzip`, plus `7z` on Linux or `ditto` and `zipinfo` on macOS. It fails if a tool is missing.
+
 ## HFS+ file names
 
 The disk image writer is not here yet, but its Unicode layer is. `unicode.hfsName` converts a UTF-8 file name to the UTF-16 form an HFS+ catalog stores, and `unicode.compareNames` orders two stored names as the catalog does:
