@@ -29,32 +29,90 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
     addCheckUniversal(b, exe);
-    addCheckHfsplus(b, mod);
+    addCheckZip(b);
+    addCheckUdif(b);
+    addCheckHfsplus(b);
 }
 
-/// `zig build check-hfsplus`: write sample HFS+ volume images and have real
-/// tools judge them. On Linux that is `fsck.hfsplus` and `7z`, which must be
-/// installed. On macOS it is `hdiutil`, `fsck_hfs` and a read-only mount.
-fn addCheckHfsplus(b: *std.Build, macpack: *std.Build.Module) void {
-    const step = b.step("check-hfsplus", "Write sample HFS+ volumes; verify them with fsck.hfsplus and 7z, or with Apple tools on macOS");
+/// `zig build check-zip`: zip a sample app bundle with nested directories,
+/// an executable, framework symlinks and non-ASCII names. Test it with
+/// unzip, extract it and check the result. Then do the same with 7z, or on
+/// macOS with ditto, and list it with zipinfo. A missing tool fails the step.
+fn addCheckZip(b: *std.Build) void {
+    const step = b.step("check-zip", "Zip a sample app; check it with unzip, plus 7z (Linux) or ditto and zipinfo (macOS)");
 
-    const check = b.addExecutable(.{
-        .name = "check-hfsplus",
+    // The sample runs on the build host, whatever -Dtarget says.
+    const host_macpack = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+    });
+    const sample = b.addExecutable(.{
+        .name = "zip-sample",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/check_hfsplus.zig"),
-            .target = macpack.resolved_target,
-            .optimize = macpack.optimize,
-            .imports = &.{.{ .name = "macpack", .module = macpack }},
+            .root_source_file = b.path("test/zip_sample.zig"),
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "macpack", .module = host_macpack }},
         }),
     });
-    const run = b.addRunArtifact(check);
-    const out = run.addOutputDirectoryArg("hfsplus");
-    // The tools are the point, so run them every time.
-    run.has_side_effects = true;
 
-    for ([_][]const u8{ "sample.hfs", "sample-512.hfs", "large.hfs", "random.hfs" }) |image| {
-        step.dependOn(&b.addInstallFile(out.path(b, image), b.fmt("check/{s}", .{image})).step);
+    const make = b.addRunArtifact(sample);
+    make.addArg("make");
+    _ = make.addOutputDirectoryArg("tree");
+    const zip = make.addOutputFileArg("Sample.zip");
+    step.dependOn(&b.addInstallFile(zip, "check/Sample.zip").step);
+
+    const unzip = b.findProgramLazy(.{ .names = &.{"unzip"} });
+    const unzip_test = std.Build.Step.Run.create(b, "unzip -t Sample.zip");
+    unzip_test.addFileArg(unzip);
+    unzip_test.addArg("-t");
+    unzip_test.addFileArg(zip);
+    step.dependOn(&unzip_test.step);
+
+    const unzip_extract = std.Build.Step.Run.create(b, "unzip Sample.zip");
+    unzip_extract.addFileArg(unzip);
+    unzip_extract.addArg("-q");
+    unzip_extract.addFileArg(zip);
+    unzip_extract.addArg("-d");
+    const unzip_out = unzip_extract.addOutputDirectoryArg("unzip");
+    step.dependOn(&verifyExtracted(b, sample, unzip_out, "unzip").step);
+
+    if (builtin.os.tag == .macos) {
+        const zipinfo = std.Build.Step.Run.create(b, "zipinfo Sample.zip");
+        zipinfo.addFileArg(b.findProgramLazy(.{ .names = &.{"zipinfo"} }));
+        zipinfo.addFileArg(zip);
+        step.dependOn(&zipinfo.step);
+
+        const ditto = std.Build.Step.Run.create(b, "ditto -x -k Sample.zip");
+        ditto.addFileArg(b.findProgramLazy(.{ .names = &.{"ditto"} }));
+        ditto.addArgs(&.{ "-x", "-k" });
+        ditto.addFileArg(zip);
+        const ditto_out = ditto.addOutputDirectoryArg("ditto");
+        step.dependOn(&verifyExtracted(b, sample, ditto_out, "ditto").step);
+    } else {
+        // p7zip installs 7z; 7-Zip's own Linux build installs 7zz.
+        const seven = b.findProgramLazy(.{ .names = &.{ "7z", "7zz" } });
+        const seven_test = std.Build.Step.Run.create(b, "7z t Sample.zip");
+        seven_test.addFileArg(seven);
+        seven_test.addArg("t");
+        seven_test.addFileArg(zip);
+        step.dependOn(&seven_test.step);
+
+        const seven_extract = std.Build.Step.Run.create(b, "7z x Sample.zip");
+        seven_extract.addFileArg(seven);
+        seven_extract.addArgs(&.{ "x", "-y" });
+        const seven_out = seven_extract.addPrefixedOutputDirectoryArg("-o", "7z");
+        seven_extract.addFileArg(zip);
+        step.dependOn(&verifyExtracted(b, sample, seven_out, "7z").step);
     }
+}
+
+/// Check that an extractor rebuilt the sample bundle in `dir`.
+fn verifyExtracted(b: *std.Build, sample: *std.Build.Step.Compile, dir: std.Build.LazyPath, tool: []const u8) *std.Build.Step.Run {
+    const verify = b.addRunArtifact(sample);
+    verify.setName(b.fmt("verify {s} extraction", .{tool}));
+    verify.addArg("verify");
+    verify.addDirectoryArg(dir);
+    return verify;
 }
 
 /// `zig build check-universal`: merge a sample program built for arm64 and
@@ -95,4 +153,62 @@ fn addCheckUniversal(b: *std.Build, macpack: *std.Build.Step.Compile) void {
     run.addFileArg(universal);
     run.expectStdErrMatch("hello from ");
     step.dependOn(&run.step);
+}
+
+/// `zig build check-udif`: wrap sample volumes in UDZO images and check them
+/// with independent tools: 7-Zip on Linux, hdiutil on macOS.
+fn addCheckUdif(b: *std.Build) void {
+    const step = b.step("check-udif", "Wrap sample volumes in UDZO images; check them with 7z (Linux) or hdiutil (macOS)");
+
+    // The tool runs on the build host, whatever -Dtarget says.
+    const host_macpack = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const tool = b.addExecutable(.{
+        .name = "check-udif",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/check_udif.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "macpack", .module = host_macpack }},
+        }),
+    });
+    const run = b.addRunArtifact(tool);
+    // It checks external tools, so it runs every time.
+    run.has_side_effects = true;
+    _ = run.addOutputDirectoryArg("check-udif");
+    step.dependOn(&run.step);
+}
+
+/// `zig build check-hfsplus`: write sample HFS+ volume images and have real
+/// tools judge them. On Linux that is `fsck.hfsplus` and `7z`, which must be
+/// installed. On macOS it is `hdiutil`, `fsck_hfs` and a read-only mount.
+fn addCheckHfsplus(b: *std.Build) void {
+    const step = b.step("check-hfsplus", "Write sample HFS+ volumes; check them with fsck.hfsplus and 7z (Linux) or fsck_hfs and a mount (macOS)");
+
+    // The tool runs on the build host, whatever -Dtarget says.
+    const host_macpack = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const tool = b.addExecutable(.{
+        .name = "check-hfsplus",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/check_hfsplus.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "macpack", .module = host_macpack }},
+        }),
+    });
+    const run = b.addRunArtifact(tool);
+    // It checks external tools, so it runs every time.
+    run.has_side_effects = true;
+    const out = run.addOutputDirectoryArg("check-hfsplus");
+
+    for ([_][]const u8{ "sample.hfs", "sample-512.hfs", "large.hfs", "random.hfs" }) |image| {
+        step.dependOn(&b.addInstallFile(out.path(b, image), b.fmt("check/{s}", .{image})).step);
+    }
 }

@@ -23,6 +23,22 @@ try macpack.fat.merge(writer, &.{ arm64_bytes, x86_64_bytes });
 
 The output matches `lipo -create` byte for byte. Slices are ordered by alignment, x86_64 first, and placed on 4 KiB or 16 KiB (arm64) boundaries.
 
+## Zip archives
+
+`zip.Writer` zips an app bundle for notarization upload or download, as `ditto -c -k` does:
+
+```zig
+const macpack = @import("macpack");
+var zw: macpack.zip.Writer = try .init(gpa, writer, .{});
+defer zw.deinit();
+try zw.addTree(io, std.Io.Dir.cwd(), "zig-out/UTCBar.app", "UTCBar.app");
+try zw.finish();
+```
+
+Symlinks stay symlinks and executables keep their execute bit, so `ditto -x -k`, Archive Utility and `unzip` restore a working bundle. The same tree gives the same bytes: every entry gets one timestamp, 1980-01-01 00:00 unless you set `Options.timestamp`. Archives past 65,534 entries or 4 GiB are rejected, since zip64 is not supported yet.
+
+`zig build check-zip` zips a sample app and checks it with `unzip`, plus `7z` on Linux or `ditto` and `zipinfo` on macOS. It fails if a tool is missing.
+
 ## HFS+ volumes
 
 Build a raw HFS+ volume image, the file system inside a disk image, from a directory tree:
@@ -43,6 +59,19 @@ try hfsplus.write(gpa, io, writer, &tree, .{ .volume_name = "UTCBar" });
 Two names in one folder that differ only in case are an error, because the volume could hold only one of them. Names are ASCII only for now. There are no resource forks, hard links or extended attributes.
 
 `zig build check-hfsplus` writes sample volumes and has real tools judge them. On Linux it needs `fsck.hfsplus` (from hfsprogs, a build that accepts image files) and `7z`. On macOS it uses `hdiutil`, `fsck_hfs` and a read-only mount.
+
+## Disk images
+
+`udif.write` wraps a raw volume, such as an HFS+ volume, in a UDZO disk image: the compressed `.dmg` format that `hdiutil` makes and macOS mounts.
+
+```zig
+const macpack = @import("macpack");
+try macpack.udif.write(gpa, writer, volume_bytes, .{});
+```
+
+The volume is compressed with zlib in 1 MiB chunks, and all-zero chunks take no space. The image has no partition map, as `hdiutil create -layout NONE` makes, and the same volume always gives the same bytes.
+
+`zig build check-udif` checks sample images with 7z on Linux, which needs p7zip installed, and with `hdiutil verify` and `hdiutil attach` on macOS.
 
 ## Development
 
