@@ -3,8 +3,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-// Build helpers for packages that depend on macpack. Each one adds a step
-// that runs the `macpack` tool and returns its output as a cached LazyPath:
+// Build helpers for packages that depend on macpack: addUniversal, addZip,
+// addUdif and addDmg. Each one adds a step that runs the `macpack` tool and
+// returns its output as a cached LazyPath:
 //
 //     const macpack = @import("macpack");
 //     const dep = b.dependency("macpack", .{ .optimize = .ReleaseSafe });
@@ -79,6 +80,41 @@ pub fn addUdif(b: *std.Build, dep: *std.Build.Dependency, options: UdifOptions) 
     const output = run.addOutputFileArg(options.name);
     run.addArg("--");
     run.addFileArg(options.volume);
+    return output;
+}
+
+pub const DmgOptions = struct {
+    /// The app bundle to put on the volume.
+    app: std.Build.LazyPath,
+    /// The app's name on the volume, such as "UTCBar.app". There is no
+    /// default, because a generated directory's own name is a cache hash.
+    app_name: []const u8,
+    /// The name the volume mounts under, such as "UTCBar".
+    volume_name: []const u8,
+    /// Put a link to /Applications next to the app.
+    applications_link: bool = true,
+    /// The output's file name, such as "UTCBar.dmg".
+    name: []const u8,
+};
+
+/// Make a drag-to-install disk image: the app bundle on an HFS+ volume
+/// next to a link to /Applications, in a UDZO image.
+///
+/// The app directory is cached as `addZip` caches its directory: a
+/// generated one is tracked by its path, and any other one is read again
+/// on every build.
+pub fn addDmg(b: *std.Build, dep: *std.Build.Dependency, options: DmgOptions) std.Build.LazyPath {
+    const run = runTool(b, dep, b.fmt("macpack dmg {s}", .{options.name}));
+    run.addArgs(&.{ "dmg", "-o" });
+    const output = run.addOutputFileArg(options.name);
+    run.addArgs(&.{ "--volume-name", options.volume_name, "--app-name", options.app_name });
+    if (!options.applications_link) run.addArg("--no-applications-link");
+    run.addArg("--");
+    run.addDirectoryArg(options.app);
+    switch (options.app) {
+        .generated => {},
+        else => run.has_side_effects = true,
+    }
     return output;
 }
 

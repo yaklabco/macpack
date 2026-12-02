@@ -70,7 +70,8 @@ jobs:
       - name: Verify a sample universal binary
         run: zig build check-universal --summary all
       # Builds examples/consumer, checks its universal binary with lipo,
-      # extracts its zip with ditto and runs the extracted app.
+      # extracts its zip with ditto and runs the extracted app, and verifies
+      # and mounts its disk image and runs the app from it.
       - name: Verify the build helper example
         run: zig build check-consumer --summary all
       # Extracts the sample zip with ditto and unzip, and lists it with zipinfo.

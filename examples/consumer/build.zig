@@ -2,9 +2,9 @@
 
 //! An app's release build that uses macpack as a dependency: it builds a
 //! program for both Mac architectures, merges them into a universal binary,
-//! lays out Demo.app around it and zips the bundle.
+//! lays out Demo.app around it, zips the bundle and makes a disk image of it.
 //!
-//!     zig build          zig-out/bin/demo and zig-out/Demo.zip
+//!     zig build          zig-out/bin/demo, zig-out/Demo.zip and zig-out/Demo.dmg
 //!     zig build check    the same, and on macOS, verify them with Apple's tools
 
 const std = @import("std");
@@ -43,18 +43,38 @@ pub fn build(b: *std.Build) void {
     const app = bundle_dir.path(b, "Demo.app");
 
     const zip = macpack.addZip(b, dep, .{ .dir = app, .prefix = "Demo.app", .name = "Demo.zip" });
+    const dmg = macpack.addDmg(b, dep, .{ .app = app, .app_name = "Demo.app", .volume_name = "Demo", .name = "Demo.dmg" });
 
     b.getInstallStep().dependOn(&b.addInstallBinFile(universal, "demo").step);
     b.getInstallStep().dependOn(&b.addInstallFile(zip, "Demo.zip").step);
+    b.getInstallStep().dependOn(&b.addInstallFile(dmg, "Demo.dmg").step);
 
-    const check = b.step("check", "Build the universal binary and zip; on macOS, verify them with lipo and ditto");
+    const check = b.step("check", "Build the universal binary, zip and disk image; on macOS, verify them with lipo, ditto and hdiutil");
     check.dependOn(b.getInstallStep());
-    if (builtin.os.tag == .macos) addMacChecks(b, check, universal, zip);
+
+    // Built on every host, so that it compiles everywhere. It runs on macOS.
+    const check_dmg_tool = b.addExecutable(.{
+        .name = "check_dmg",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/check_dmg.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    check.dependOn(&check_dmg_tool.step);
+    if (builtin.os.tag == .macos) addMacChecks(b, check, universal, zip, dmg, check_dmg_tool);
 }
 
 /// Check the outputs with Apple's own tools: lipo reads the universal
-/// binary, ditto extracts the zip, and the extracted app runs.
-fn addMacChecks(b: *std.Build, check: *std.Build.Step, universal: std.Build.LazyPath, zip: std.Build.LazyPath) void {
+/// binary, ditto extracts the zip and the extracted app runs, and hdiutil
+/// verifies and mounts the disk image and the app runs from it.
+fn addMacChecks(
+    b: *std.Build,
+    check: *std.Build.Step,
+    universal: std.Build.LazyPath,
+    zip: std.Build.LazyPath,
+    dmg: std.Build.LazyPath,
+    check_dmg_tool: *std.Build.Step.Compile,
+) void {
     const info = b.addSystemCommand(&.{ "lipo", "-info" });
     info.addFileArg(universal);
     info.expectStdOutMatch("x86_64 arm64");
@@ -78,4 +98,11 @@ fn addMacChecks(b: *std.Build, check: *std.Build.Step, universal: std.Build.Lazy
         run.expectStdErrMatch("hello from ");
         check.dependOn(&run.step);
     }
+
+    // hdiutil attaches the image, so the check runs every time.
+    const check_dmg = b.addRunArtifact(check_dmg_tool);
+    check_dmg.has_side_effects = true;
+    _ = check_dmg.addOutputDirectoryArg("check-dmg");
+    check_dmg.addFileArg(dmg);
+    check.dependOn(&check_dmg.step);
 }
