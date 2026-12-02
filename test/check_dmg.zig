@@ -326,10 +326,13 @@ fn checkOnMacos(ctx: *Context, want: []const Entry) !void {
     try ctx.remove("mnt");
     try Io.Dir.cwd().createDirPath(ctx.io, mount_point);
     const attach = try ctx.run(&.{ "/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount_point, "Sample.dmg" });
-    // Each line names a device. The image has no partition map, so there
-    // is one: the volume itself.
+    // hdiutil may print other lines first, such as the checksum it
+    // expected. The image has no partition map, so one device is named:
+    // the volume itself.
     var words = std.mem.tokenizeAny(u8, attach, " \t\r\n");
-    const device = words.next() orelse "";
+    const device = while (words.next()) |word| {
+        if (std.mem.startsWith(u8, word, "/dev/disk")) break word;
+    } else "";
     if (!std.mem.startsWith(u8, device, "/dev/disk")) return fail("hdiutil attach did not name a device", .{});
     var attached = true;
     defer if (attached) {

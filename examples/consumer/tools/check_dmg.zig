@@ -32,8 +32,12 @@ pub fn main(init: std.process.Init) !u8 {
     try cwd.deleteTree(io, mnt);
     try cwd.createDirPath(io, mnt);
     const attach = try run(io, arena, &.{ "/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mnt, image }) orelse return 1;
+    // hdiutil may print other lines first, such as the checksum it
+    // expected. The first device it names is the volume.
     var words = std.mem.tokenizeAny(u8, attach.stdout, " \t\r\n");
-    const device = words.next() orelse "";
+    const device = while (words.next()) |word| {
+        if (std.mem.startsWith(u8, word, "/dev/disk")) break word;
+    } else "";
     if (!std.mem.startsWith(u8, device, "/dev/disk")) {
         std.debug.print("check_dmg: hdiutil attach named no device\n", .{});
         return 1;
