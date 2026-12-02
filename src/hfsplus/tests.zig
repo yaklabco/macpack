@@ -544,11 +544,16 @@ fn generatedTree(folders: u32, files_per_folder: u32, depth: u32, name_len: usiz
             // Mixed case, so that byte order and catalog order differ.
             const prefix = if (f % 2 == 0) "File" else "file";
             const name = try paddedName(&name_buf, prefix, f, name_len);
-            _ = try tree.addFile(parent, name, .{ .bytes = name[0 .. name.len % 7] }, .file);
+            // The tree borrows file bytes, so they must outlive this
+            // function. The name buffer does not.
+            _ = try tree.addFile(parent, name, .{ .bytes = generated_bytes[0 .. (d + f) % 7] }, .file);
         }
     }
     return tree;
 }
+
+/// File contents for `generatedTree`: a prefix of this, up to six bytes.
+const generated_bytes = "macpack";
 
 fn paddedName(buf: []u8, prefix: []const u8, n: usize, len: usize) ![]const u8 {
     const name = try std.fmt.bufPrint(buf, "{s}-{d}", .{ prefix, n });
