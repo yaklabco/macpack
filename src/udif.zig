@@ -15,15 +15,14 @@
 //!    the property list and carries CRC-32 checksums.
 //!
 //! The image has no partition map: its one `blkx` entry covers the whole
-//! volume, as `hdiutil create -layout NONE` makes. Output is deterministic.
-//! The segment ID that the trailer needs is derived from the data fork.
+//! volume, as `hdiutil create -layout NONE` makes. Output is deterministic:
+//! nothing depends on the time or on random numbers.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const flate = std.compress.flate;
 const Crc32 = std.hash.Crc32;
-const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const sector_size = 512;
 
@@ -167,51 +166,47 @@ pub fn write(
     }});
     try w.writeAll(xml.written());
 
-    var be_crc: [4]u8 = undefined;
-    std.mem.writeInt(u32, &be_crc, blkx_crc, .big);
     try writeKoly(w, .{
         .data_fork_length = fork.len,
         .xml_offset = fork.len,
         .xml_length = xml.written().len,
-        .segment_id = fork.segmentId(),
         .data_checksum = fork.crc.final(),
-        .master_checksum = Crc32.hash(&be_crc),
+        .master_checksum = masterChecksum(&.{blkx_crc}),
         .sector_count = sector_count,
     });
 }
 
-/// Passes data fork bytes through to the output and keeps their length,
-/// CRC-32 and SHA-256.
+/// Passes data fork bytes through to the output and keeps their length and
+/// CRC-32.
 const ForkWriter = struct {
     out: *Writer,
     len: u64 = 0,
     crc: Crc32 = .init(),
-    sha: Sha256 = .init(.{}),
 
     fn writeAll(f: *ForkWriter, bytes: []const u8) Writer.Error!void {
         try f.out.writeAll(bytes);
         f.len += bytes.len;
         f.crc.update(bytes);
-        f.sha.update(bytes);
-    }
-
-    /// A UUID (RFC 9562 version 8) taken from the data fork's SHA-256, so
-    /// the same image always gets the same segment ID.
-    fn segmentId(f: *ForkWriter) [16]u8 {
-        const digest = f.sha.finalResult();
-        var id = digest[0..16].*;
-        id[6] = (id[6] & 0x0f) | 0x80;
-        id[8] = (id[8] & 0x3f) | 0x80;
-        return id;
     }
 };
+
+/// The trailer's master checksum: the CRC-32 of every `blkx` table's
+/// CRC-32, each as 4 big-endian bytes, in table order.
+fn masterChecksum(table_crcs: []const u32) u32 {
+    var crc: Crc32 = .init();
+    for (table_crcs) |c| {
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bytes, c, .big);
+        crc.update(&bytes);
+    }
+    return crc.final();
+}
 
 /// The fields of a `koly` trailer that vary between images.
 const Koly = struct {
     data_fork_length: u64,
     xml_offset: u64,
     xml_length: u64,
-    segment_id: [16]u8,
     data_checksum: u32,
     master_checksum: u32,
     sector_count: u64,
@@ -228,9 +223,9 @@ fn writeKoly(w: *Writer, k: Koly) Writer.Error!void {
     try w.writeInt(u64, k.data_fork_length, .big);
     try w.writeInt(u64, 0, .big); // resource fork offset
     try w.writeInt(u64, 0, .big); // resource fork length
-    try w.writeInt(u32, 1, .big); // segment number
-    try w.writeInt(u32, 1, .big); // segment count
-    try w.writeAll(&k.segment_id);
+    // Segment number, count and ID. hdiutil leaves them zero in a
+    // single-file image.
+    try w.splatByteAll(0, 24);
     try writeChecksum(w, k.data_checksum);
     try w.writeInt(u64, k.xml_offset, .big);
     try w.writeInt(u64, k.xml_length, .big);
@@ -547,14 +542,18 @@ pub const internal = struct {
         errdefer gpa.free(out);
         @memset(out, 0);
 
-        var master: Crc32 = .init();
+        const table_crcs = try gpa.alloc(u32, entries.len);
+        defer gpa.free(table_crcs);
         const window = try gpa.alloc(u8, flate.max_window_len);
         defer gpa.free(window);
-        for (entries) |e| {
+        for (entries, table_crcs) |e, *table_crc| {
             const table = try parseBlockTable(gpa, e.data);
             defer gpa.free(table.chunks);
             const base = table.sector * sector_size;
             if (base + table.sector_count * sector_size > out.len) return error.BadBlockTable;
+            // A table's checksum covers its sectors in order, leaving out
+            // ignored ones: hdiutil gives a table of free space checksum 0.
+            var crc: Crc32 = .init();
             for (table.chunks) |c| {
                 if (c.type == .terminator) break;
                 if (c.type == .comment) continue;
@@ -578,17 +577,13 @@ pub const internal = struct {
                     },
                     else => return error.UnsupportedChunk,
                 }
+                if (c.type != .ignore) crc.update(dst);
             }
-            const range = out[base..][0 .. table.sector_count * sector_size];
-            if (table.checksum_type == checksum_type_crc32) {
-                const crc = Crc32.hash(range);
-                if (crc != table.checksum) return error.ChecksumMismatch;
-            }
-            var be_crc: [4]u8 = undefined;
-            std.mem.writeInt(u32, &be_crc, table.checksum, .big);
-            master.update(&be_crc);
+            if (table.checksum_type == checksum_type_crc32 and crc.final() != table.checksum)
+                return error.ChecksumMismatch;
+            table_crc.* = table.checksum;
         }
-        if (t.master_checksum_type == checksum_type_crc32 and master.final() != t.master_checksum)
+        if (t.master_checksum_type == checksum_type_crc32 and masterChecksum(table_crcs) != t.master_checksum)
             return error.ChecksumMismatch;
         return out;
     }
@@ -627,13 +622,10 @@ fn expectRoundTrip(volume: []const u8, options: Options) !void {
 test "koly trailer layout" {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var id: [16]u8 = undefined;
-    for (&id, 0..) |*b, i| b.* = @intCast(0xa0 + i);
     try writeKoly(&out.writer, .{
         .data_fork_length = 0x1122,
         .xml_offset = 0x1122,
         .xml_length = 0x3344,
-        .segment_id = id,
         .data_checksum = 0xdeadbeef,
         .master_checksum = 0xcafef00d,
         .sector_count = 0x5566,
@@ -643,8 +635,7 @@ test "koly trailer layout" {
     var want: [512]u8 = @splat(0);
     want[0..16].* = "koly\x00\x00\x00\x04\x00\x00\x02\x00\x00\x00\x00\x01".*;
     want[32..40].* = "\x00\x00\x00\x00\x00\x00\x11\x22".*; // data fork length
-    want[56..64].* = "\x00\x00\x00\x01\x00\x00\x00\x01".*; // segment 1 of 1
-    want[64..80].* = id;
+    // Segment number, count and ID stay zero, as hdiutil leaves them.
     want[80..92].* = "\x00\x00\x00\x02\x00\x00\x00\x20\xde\xad\xbe\xef".*;
     want[216..232].* = "\x00\x00\x00\x00\x00\x00\x11\x22\x00\x00\x00\x00\x00\x00\x33\x44".*;
     want[352..364].* = "\x00\x00\x00\x02\x00\x00\x00\x20\xca\xfe\xf0\x0d".*;
@@ -834,10 +825,11 @@ test "output is deterministic" {
     defer testing.allocator.free(b);
     try testing.expectEqualSlices(u8, a, b);
 
-    // The segment ID is a version 8 UUID.
+    // No random segment ID: hdiutil leaves the segment fields zero.
     const t = try internal.parseTrailer(a);
-    try testing.expectEqual(@as(u8, 0x80), t.segment_id[6] & 0xf0);
-    try testing.expectEqual(@as(u8, 0x80), t.segment_id[8] & 0xc0);
+    try testing.expectEqual(@as(u32, 0), t.segment_number);
+    try testing.expectEqual(@as(u32, 0), t.segment_count);
+    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &t.segment_id);
 }
 
 test "extract rejects a corrupted chunk" {
@@ -855,4 +847,43 @@ test "rejects volumes that are empty or not whole sectors" {
     try testing.expectError(error.EmptyVolume, writeAlloc("", .{}));
     try testing.expectError(error.NotSectorAligned, writeAlloc(&@as([513]u8, @splat(0)), .{}));
     try testing.expectError(error.InvalidChunkSize, writeAlloc(&zero_sector, .{ .chunk_sectors = 0 }));
+}
+
+test "master checksum matches one hdiutil computed" {
+    // The blkx checksums and master checksum of a GPT image that hdiutil
+    // made on macOS 26 (`hdiutil create -srcfolder -format UDZO`).
+    try testing.expectEqual(@as(u32, 0xc33c8fe0), masterChecksum(&.{
+        0x50bb1f91, 0x87d171f2, 0x51fef548, 0x00000000,
+        0xcf1b7ef3, 0x00000000, 0x51fef548, 0xe2c508ba,
+    }));
+}
+
+test "the reader leaves ignored sectors out of a table's checksum" {
+    // hdiutil gives a table of free space, all "ignore" chunks, checksum 0.
+    var mish: Writer.Allocating = .init(testing.allocator);
+    defer mish.deinit();
+    try writeMish(&mish.writer, .{
+        .sector_count = 6,
+        .buffers_needed = 2056,
+        .block_descriptors = 3,
+        .checksum = 0,
+    }, &.{
+        .{ .type = .ignore, .sector = 0, .sector_count = 6, .offset = 0, .length = 0 },
+        .{ .type = .terminator, .sector = 6, .sector_count = 0, .offset = 0, .length = 0 },
+    });
+    var image: Writer.Allocating = .init(testing.allocator);
+    defer image.deinit();
+    try writePlist(&image.writer, &.{.{ .name = " (Apple_Free : 3)", .id = 2, .mish = mish.written() }});
+    const xml_len = image.written().len;
+    try writeKoly(&image.writer, .{
+        .data_fork_length = 0,
+        .xml_offset = 0,
+        .xml_length = xml_len,
+        .data_checksum = 0,
+        .master_checksum = masterChecksum(&.{0}),
+        .sector_count = 6,
+    });
+    const back = try internal.extract(testing.allocator, image.written());
+    defer testing.allocator.free(back);
+    try testing.expectEqualSlices(u8, &@as([6 * 512]u8, @splat(0)), back);
 }
