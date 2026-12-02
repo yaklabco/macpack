@@ -96,6 +96,38 @@ pub fn udif(ctx: Context, a: args.Udif) u8 {
     return writeOutput(ctx, "udif", a.output, .default_file, Image{ .gpa = ctx.gpa, .volume = volume }, "cannot make the image");
 }
 
+pub fn dmg(ctx: Context, a: args.Dmg) u8 {
+    var app = ctx.cwd.openDir(ctx.io, a.app, .{ .iterate = true }) catch |err|
+        return fail(ctx, "dmg", "cannot open {s}: {t}", .{ a.app, err });
+    defer app.close(ctx.io);
+    const app_name = a.app_name orelse defaultPrefix(a.app);
+    if (app_name.len == 0) return fail(ctx, "dmg", "'{s}' does not name the app. Pass --app-name.", .{a.app});
+
+    // Loading the app and planning the volume finds every problem with
+    // them, so a failure here leaves no output behind.
+    var diagnostic: macpack.dmg.Diagnostic = .{};
+    var image: macpack.dmg.Image = macpack.dmg.Image.init(ctx.gpa, ctx.io, app, .{
+        .volume_name = a.volume_name,
+        .app_name = app_name,
+        .applications_link = a.applications_link,
+        .diagnostic = &diagnostic,
+    }) catch |err| {
+        if (err == error.OutOfMemory) return outOfMemory(ctx, "dmg");
+        if (diagnostic.path()) |path| return fail(ctx, "dmg", "cannot put {s} on a volume: {t}: {s}", .{ a.app, err, path });
+        return fail(ctx, "dmg", "cannot put {s} on a volume: {t}", .{ a.app, err });
+    };
+    defer image.deinit();
+
+    const Image = struct {
+        io: Io,
+        image: *const macpack.dmg.Image,
+        pub fn write(i: @This(), w: *Io.Writer) !void {
+            try i.image.write(i.io, w);
+        }
+    };
+    return writeOutput(ctx, "dmg", a.output, .default_file, Image{ .io = ctx.io, .image = &image }, "cannot make the image");
+}
+
 /// Write the output that `source.write` produces to a temporary file next
 /// to `path`, then rename it over `path`. On any failure the temporary file
 /// is removed and `path` is left as it was. `what` starts the message for
@@ -468,4 +500,118 @@ test "udif with a missing volume fails" {
     try testing.expectEqual(1, udif(f.context(), .{ .output = "App.dmg", .volume = "volume.hfs" }));
     try f.expectError("macpack udif: cannot read volume.hfs: FileNotFound\n");
     try f.expectListing("");
+}
+
+/// The disk image `dmg.create` makes of `app_path` with `options`.
+fn expectedDmg(f: *Fixture, app_path: []const u8, options: macpack.dmg.Options) ![]u8 {
+    var app = try f.tmp.dir.openDir(testing.io, app_path, .{ .iterate = true });
+    defer app.close(testing.io);
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try macpack.dmg.create(testing.allocator, testing.io, &out.writer, app, options);
+    return out.toOwnedSlice();
+}
+
+fn expectFile(f: *Fixture, path: []const u8, expected: []const u8) !void {
+    const got = try f.read(path);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, expected, got);
+}
+
+test "dmg writes a disk image of the app under its base name" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    try writeApp(&f);
+
+    try testing.expectEqual(0, dmg(f.context(), .{ .output = "App.dmg", .volume_name = "App", .app = "build/App.app/" }));
+    try f.expectError("");
+    const expected = try expectedDmg(&f, "build/App.app", .{ .volume_name = "App", .app_name = "App.app" });
+    defer testing.allocator.free(expected);
+    try expectFile(&f, "App.dmg", expected);
+    try f.expectListing("App.dmg build");
+}
+
+test "dmg takes another app name and can leave out the Applications link" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    try writeApp(&f);
+
+    try testing.expectEqual(0, dmg(f.context(), .{
+        .output = "Other.dmg",
+        .volume_name = "Other",
+        .app_name = "Other.app",
+        .applications_link = false,
+        .app = "build/App.app",
+    }));
+    try f.expectError("");
+    const expected = try expectedDmg(&f, "build/App.app", .{
+        .volume_name = "Other",
+        .app_name = "Other.app",
+        .applications_link = false,
+    });
+    defer testing.allocator.free(expected);
+    try expectFile(&f, "Other.dmg", expected);
+}
+
+test "dmg of a missing directory fails and writes nothing" {
+    var f: Fixture = .init();
+    defer f.deinit();
+
+    try testing.expectEqual(1, dmg(f.context(), .{ .output = "App.dmg", .volume_name = "App", .app = "App.app" }));
+    try f.expectError("macpack dmg: cannot open App.app: FileNotFound\n");
+    try f.expectListing("");
+}
+
+test "dmg of a file fails and writes nothing" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    try f.write("file", "data");
+
+    try testing.expectEqual(1, dmg(f.context(), .{ .output = "App.dmg", .volume_name = "App", .app = "file" }));
+    try f.expectError("macpack dmg: cannot open file: NotDir\n");
+    try f.expectListing("file");
+}
+
+test "dmg of . needs an app name" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    try writeApp(&f);
+    var app = try f.tmp.dir.openDir(testing.io, "build/App.app", .{});
+    defer app.close(testing.io);
+    var ctx = f.context();
+    ctx.cwd = app;
+
+    try testing.expectEqual(1, dmg(ctx, .{ .output = "../../App.dmg", .volume_name = "App", .app = "." }));
+    try f.expectError("macpack dmg: '.' does not name the app. Pass --app-name.\n");
+    try f.expectListing("build");
+
+    try testing.expectEqual(0, dmg(ctx, .{ .output = "../../App.dmg", .volume_name = "App", .app_name = "App.app", .app = "." }));
+    try f.expectListing("App.dmg build");
+}
+
+test "dmg with names that clash on HFS+ says which, and writes nothing" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    try writeApp(&f);
+    try f.write("build/App.app/Contents/a.txt", "1");
+    try f.write("build/App.app/Contents/A.txt", "2");
+    // A case-insensitive host holds one file, and there is nothing to clash.
+    const lower = try f.read("build/App.app/Contents/a.txt");
+    defer testing.allocator.free(lower);
+    if (std.mem.eql(u8, lower, "2")) return error.SkipZigTest;
+
+    try testing.expectEqual(1, dmg(f.context(), .{ .output = "App.dmg", .volume_name = "App", .app = "build/App.app" }));
+    try f.expectError("macpack dmg: cannot put build/App.app on a volume: DuplicateName: App.app/Contents/a.txt\n");
+    try f.expectListing("build");
+}
+
+test "dmg with a bad volume name fails and writes nothing" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    try writeApp(&f);
+
+    const long: [300]u8 = @splat('v');
+    try testing.expectEqual(1, dmg(f.context(), .{ .output = "App.dmg", .volume_name = &long, .app = "build/App.app" }));
+    try f.expectError("macpack dmg: cannot put build/App.app on a volume: NameTooLong\n");
+    try f.expectListing("build");
 }

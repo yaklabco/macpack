@@ -48,6 +48,7 @@ pub fn main(init: std.process.Init) !u8 {
         .fat => |a| commands.fat(ctx, a),
         .zip => |a| commands.zip(ctx, a),
         .udif => |a| commands.udif(ctx, a),
+        .dmg => |a| commands.dmg(ctx, a),
     };
 }
 
