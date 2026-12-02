@@ -43,6 +43,11 @@ jobs:
       # Wraps sample bytes in a UDZO image, then tests and extracts it with 7z.
       - name: Check UDZO images
         run: zig build check-udif --summary all
+      - name: Install fsck.hfsplus
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq hfsprogs p7zip-full
+      # Checks sample volumes with fsck.hfsplus and compares what 7z reads back.
+      - name: Check HFS+ volumes
+        run: zig build check-hfsplus --summary all
 
   macos:
     name: Verify with Apple tools
@@ -71,6 +76,10 @@ jobs:
       # with hdiutil. Also prints hdiutil's own UDZO layout as evidence.
       - name: Verify UDZO images with hdiutil
         run: zig build check-udif --summary all
+      # Attaches each sample volume, runs fsck_hfs on it, then mounts it
+      # read-only and compares it with what went in.
+      - name: Verify HFS+ volumes
+        run: zig build check-hfsplus --summary all
       # Compares name storage and ordering with an HFS+ volume made by hdiutil.
       - name: Verify HFS+ file names
         run: zig build check-hfs-names --summary all

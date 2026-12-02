@@ -128,6 +128,7 @@ pub fn build(b: *std.Build) void {
     addCheckConsumer(b);
     addCheckZip(b);
     addCheckUdif(b);
+    addCheckHfsplus(b);
     addGenUnicode(b, test_step);
     addCheckHfsNames(b, mod);
 }
@@ -369,4 +370,35 @@ fn addCheckUdif(b: *std.Build) void {
     run.has_side_effects = true;
     _ = run.addOutputDirectoryArg("check-udif");
     step.dependOn(&run.step);
+}
+
+/// `zig build check-hfsplus`: write sample HFS+ volume images and have real
+/// tools judge them. On Linux that is `fsck.hfsplus` and `7z`, which must be
+/// installed. On macOS it is `hdiutil`, `fsck_hfs` and a read-only mount.
+fn addCheckHfsplus(b: *std.Build) void {
+    const step = b.step("check-hfsplus", "Write sample HFS+ volumes; check them with fsck.hfsplus and 7z (Linux) or fsck_hfs and a mount (macOS)");
+
+    // The tool runs on the build host, whatever -Dtarget says.
+    const host_macpack = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const tool = b.addExecutable(.{
+        .name = "check-hfsplus",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/check_hfsplus.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "macpack", .module = host_macpack }},
+        }),
+    });
+    const run = b.addRunArtifact(tool);
+    // It checks external tools, so it runs every time.
+    run.has_side_effects = true;
+    const out = run.addOutputDirectoryArg("check-hfsplus");
+
+    for ([_][]const u8{ "sample.hfs", "sample-512.hfs", "large.hfs", "random.hfs" }) |image| {
+        step.dependOn(&b.addInstallFile(out.path(b, image), b.fmt("check/{s}", .{image})).step);
+    }
 }
