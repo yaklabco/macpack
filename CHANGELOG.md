@@ -12,3 +12,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `macpack fat -o <output> <thin>...` command.
 - `zig build check-universal`, which merges a sample program built for arm64 and x86_64 and, on macOS, checks it with `lipo` and runs it.
 - `zip.Writer`: a streaming, deterministic zip writer for app bundles. It stores or deflates files, keeps symlinks and Unix permissions, and adds a whole directory tree with `addTree`. `zig build check-zip` checks a sample with unzip, 7z and, on macOS, ditto.
+- `udif.write`: wrap a raw disk volume in a UDZO disk image (zlib-compressed UDIF) with no partition map. Output is deterministic. `zig build check-udif` checks sample images with 7z on Linux and with `hdiutil verify` and `hdiutil attach` on macOS.
