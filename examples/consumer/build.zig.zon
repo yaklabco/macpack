@@ -1,0 +1,16 @@
+.{
+    .name = .macpack_consumer,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x866985c6b26b0b1a,
+    .dependencies = .{
+        .macpack = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "Info.plist",
+        "src",
+        "tools",
+    },
+}

@@ -88,6 +88,9 @@ fn make(io: Io, gpa: std.mem.Allocator, tree_path: []const u8, zip_path: []const
     try cwd.createDirPath(io, tree_path);
     var tree = try cwd.openDir(io, tree_path, .{});
     defer tree.close(io);
+    // The build may run this again into the same directory, such as one a
+    // restored cache left behind. Start from an empty tree.
+    try tree.deleteTree(io, "Sample.app");
 
     for (dirs) |d| try tree.createDirPath(io, d);
     for (files) |f| {
