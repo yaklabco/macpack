@@ -6,7 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const Name = enum { fat, zip, udif };
+pub const Name = enum { fat, zip, udif, dmg };
 
 pub const Command = union(enum) {
     /// Show help: the overview for null, otherwise one command's help.
@@ -14,6 +14,7 @@ pub const Command = union(enum) {
     fat: Fat,
     zip: Zip,
     udif: Udif,
+    dmg: Dmg,
 };
 
 pub const Fat = struct {
@@ -33,6 +34,15 @@ pub const Udif = struct {
     volume: []const u8,
 };
 
+pub const Dmg = struct {
+    output: []const u8,
+    volume_name: []const u8,
+    /// The app's name on the volume. Null means the base name of `app`.
+    app_name: ?[]const u8 = null,
+    applications_link: bool = true,
+    app: []const u8,
+};
+
 pub const Problem = enum {
     missing_command,
     unknown_command,
@@ -40,8 +50,12 @@ pub const Problem = enum {
     missing_value,
     duplicate_option,
     missing_output,
+    /// A required option other than -o.
+    missing_option,
     missing_input,
     unexpected_argument,
+    /// A value given to an option that takes none.
+    unexpected_value,
 };
 
 /// What was wrong with the command line, for the error message.
@@ -49,7 +63,8 @@ pub const Diagnostic = struct {
     /// The command being parsed, if parsing got that far.
     command: ?Name = null,
     problem: Problem = .missing_command,
-    /// The argument at fault, or for `missing_input` what was missing.
+    /// The argument at fault, or for `missing_input` and `missing_option`
+    /// what was missing.
     arg: []const u8 = "",
 
     pub fn format(d: Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -62,6 +77,8 @@ pub const Diagnostic = struct {
             .missing_output => try w.writeAll("missing -o <output>"),
             .missing_input => try w.print("missing {s}", .{d.arg}),
             .unexpected_argument => try w.print("unexpected argument '{s}'", .{d.arg}),
+            .missing_option => try w.print("missing {s}", .{d.arg}),
+            .unexpected_value => try w.print("option '{s}' takes no value", .{d.arg}),
         }
     }
 };
@@ -97,6 +114,9 @@ pub fn parse(arena: Allocator, args: []const []const u8, diag: *Diagnostic) Erro
 
     var output: ?[]const u8 = null;
     var prefix: ?[]const u8 = null;
+    var volume_name: ?[]const u8 = null;
+    var app_name: ?[]const u8 = null;
+    var no_applications_link = false;
     var inputs: std.ArrayList([]const u8) = .empty;
 
     var i: usize = 0;
@@ -115,10 +135,20 @@ pub fn parse(arena: Allocator, args: []const []const u8, diag: *Diagnostic) Erro
         // Split `--name=value`.
         const eq = if (std.mem.startsWith(u8, arg, "--")) std.mem.indexOfScalar(u8, arg, '=') else null;
         const flag = if (eq) |e| arg[0..e] else arg;
+        if (name == .dmg and std.mem.eql(u8, flag, "--no-applications-link")) {
+            if (eq != null) return usage(diag, .unexpected_value, flag);
+            if (no_applications_link) return usage(diag, .duplicate_option, flag);
+            no_applications_link = true;
+            continue;
+        }
         const slot: *?[]const u8 = if (std.mem.eql(u8, flag, "-o") or std.mem.eql(u8, flag, "--output"))
             &output
         else if (name == .zip and std.mem.eql(u8, flag, "--prefix"))
             &prefix
+        else if (name == .dmg and std.mem.eql(u8, flag, "--volume-name"))
+            &volume_name
+        else if (name == .dmg and std.mem.eql(u8, flag, "--app-name"))
+            &app_name
         else
             return usage(diag, .unknown_option, flag);
 
@@ -128,16 +158,19 @@ pub fn parse(arena: Allocator, args: []const []const u8, diag: *Diagnostic) Erro
             break :value rest[i];
         };
         if (slot.* != null) return usage(diag, .duplicate_option, flag);
-        // An empty prefix means the top level; an empty output means nothing.
-        if (value.len == 0 and slot == &output) return usage(diag, .missing_value, flag);
+        // An empty prefix means the top level. Any other empty value means
+        // nothing.
+        if (value.len == 0 and slot != &prefix) return usage(diag, .missing_value, flag);
         slot.* = value;
     }
 
     const out = output orelse return usage(diag, .missing_output, "");
+    if (name == .dmg and volume_name == null) return usage(diag, .missing_option, "--volume-name <name>");
     const input_name = switch (name) {
         .fat => "<thin-macho>",
         .zip => "<dir>",
         .udif => "<volume>",
+        .dmg => "<app>",
     };
     if (inputs.items.len == 0) return usage(diag, .missing_input, input_name);
     if (name != .fat and inputs.items.len > 1) return usage(diag, .unexpected_argument, inputs.items[1]);
@@ -146,6 +179,13 @@ pub fn parse(arena: Allocator, args: []const []const u8, diag: *Diagnostic) Erro
         .fat => .{ .fat = .{ .output = out, .inputs = inputs.items } },
         .zip => .{ .zip = .{ .output = out, .prefix = prefix, .dir = inputs.items[0] } },
         .udif => .{ .udif = .{ .output = out, .volume = inputs.items[0] } },
+        .dmg => .{ .dmg = .{
+            .output = out,
+            .volume_name = volume_name.?,
+            .app_name = app_name,
+            .applications_link = !no_applications_link,
+            .app = inputs.items[0],
+        } },
     };
 }
 
@@ -156,6 +196,7 @@ pub fn synopsis(name: ?Name) []const u8 {
         .fat => "usage: macpack fat -o <output> <thin-macho>...\n",
         .zip => "usage: macpack zip -o <output.zip> [--prefix <name>] <dir>\n",
         .udif => "usage: macpack udif -o <output.dmg> <volume>\n",
+        .dmg => "usage: macpack dmg -o <output.dmg> --volume-name <name> [--app-name <name>] [--no-applications-link] <app>\n",
     };
 }
 
@@ -169,6 +210,7 @@ pub fn help(name: ?Name) []const u8 {
         \\  fat    merge thin Mach-O files into a universal binary
         \\  zip    zip a directory tree, such as an app bundle
         \\  udif   wrap a raw disk volume in a compressed disk image
+        \\  dmg    make a drag-to-install disk image of an app bundle
         \\  help   show help for a command
         \\
         \\Run 'macpack <command> --help' for a command's options.
@@ -207,6 +249,22 @@ pub fn help(name: ?Name) []const u8 {
             \\options:
             \\  -o, --output <path>  write the disk image here
             \\  -h, --help           show this help
+            \\
+        ++ exit_status,
+        .dmg => comptime synopsis(.dmg) ++
+            \\
+            \\Put the app bundle at <app> on an HFS+ volume next to Applications, a
+            \\link to /Applications, and write the volume as a UDZO disk image. The
+            \\app keeps its folders, symlinks and execute bits. The same app always
+            \\gives the same image.
+            \\
+            \\options:
+            \\  -o, --output <path>       write the disk image here
+            \\  --volume-name <name>      the name the volume mounts under
+            \\  --app-name <name>         the app's name on the volume. The default
+            \\                            is the base name of <app>.
+            \\  --no-applications-link    leave out the link to /Applications
+            \\  -h, --help                show this help
             \\
         ++ exit_status,
     };
@@ -308,7 +366,7 @@ test "no command" {
 }
 
 test "unknown command" {
-    try expectUsage(.{ .problem = .unknown_command, .arg = "dmg" }, "unknown command 'dmg'", &.{ "dmg", "-o", "x" });
+    try expectUsage(.{ .problem = .unknown_command, .arg = "pkg" }, "unknown command 'pkg'", &.{ "pkg", "-o", "x" });
     try expectUsage(.{ .problem = .unknown_command, .arg = "nope" }, "unknown command 'nope'", &.{ "help", "nope" });
     try expectUsage(.{ .problem = .unknown_option, .arg = "--verbose" }, "unknown option '--verbose'", &.{"--verbose"});
 }
@@ -363,4 +421,48 @@ test "every help text starts with its synopsis and names its options" {
         try testing.expect(std.mem.indexOf(u8, help(null), "  " ++ field ++ " ") != null);
     }
     try testing.expect(std.mem.indexOf(u8, help(.zip), "--prefix") != null);
+}
+
+test "dmg takes -o, a volume name and one app" {
+    try expectCommand(.{ .dmg = .{ .output = "UTCBar.dmg", .volume_name = "UTCBar", .app = "zig-out/UTCBar.app" } }, &.{ "dmg", "-o", "UTCBar.dmg", "--volume-name", "UTCBar", "zig-out/UTCBar.app" });
+    try expectCommand(.{ .dmg = .{ .output = "o.dmg", .volume_name = "My App", .app = "a" } }, &.{ "dmg", "a", "--volume-name=My App", "--output=o.dmg" });
+}
+
+test "dmg takes an app name and can leave out the Applications link" {
+    try expectCommand(.{ .dmg = .{
+        .output = "o.dmg",
+        .volume_name = "V",
+        .app_name = "Demo.app",
+        .applications_link = false,
+        .app = "bundle",
+    } }, &.{ "dmg", "--no-applications-link", "-o", "o.dmg", "--app-name", "Demo.app", "--volume-name", "V", "bundle" });
+}
+
+test "dmg needs a volume name" {
+    try expectUsage(.{ .command = .dmg, .problem = .missing_option, .arg = "--volume-name <name>" }, "missing --volume-name <name>", &.{ "dmg", "-o", "o.dmg", "App.app" });
+    try expectUsage(.{ .command = .dmg, .problem = .missing_value, .arg = "--volume-name" }, "option '--volume-name' needs a value", &.{ "dmg", "-o", "o.dmg", "--volume-name=", "App.app" });
+    try expectUsage(.{ .command = .dmg, .problem = .missing_value, .arg = "--app-name" }, "option '--app-name' needs a value", &.{ "dmg", "-o", "o.dmg", "--volume-name", "V", "--app-name", "", "App.app" });
+}
+
+test "dmg needs one app" {
+    try expectUsage(.{ .command = .dmg, .problem = .missing_input, .arg = "<app>" }, "missing <app>", &.{ "dmg", "-o", "o.dmg", "--volume-name", "V" });
+    try expectUsage(.{ .command = .dmg, .problem = .unexpected_argument, .arg = "B.app" }, "unexpected argument 'B.app'", &.{ "dmg", "-o", "o.dmg", "--volume-name", "V", "A.app", "B.app" });
+}
+
+test "--no-applications-link takes no value and is given once" {
+    try expectUsage(.{ .command = .dmg, .problem = .unexpected_value, .arg = "--no-applications-link" }, "option '--no-applications-link' takes no value", &.{ "dmg", "-o", "o", "--volume-name", "V", "--no-applications-link=yes", "A.app" });
+    try expectUsage(.{ .command = .dmg, .problem = .duplicate_option, .arg = "--no-applications-link" }, "option '--no-applications-link' given more than once", &.{ "dmg", "-o", "o", "--volume-name", "V", "--no-applications-link", "--no-applications-link", "A.app" });
+}
+
+test "dmg options belong to dmg only" {
+    try expectUsage(.{ .command = .zip, .problem = .unknown_option, .arg = "--volume-name" }, "unknown option '--volume-name'", &.{ "zip", "-o", "o", "--volume-name", "V", "d" });
+    try expectUsage(.{ .command = .udif, .problem = .unknown_option, .arg = "--no-applications-link" }, "unknown option '--no-applications-link'", &.{ "udif", "-o", "o", "--no-applications-link", "v" });
+    try expectUsage(.{ .command = .dmg, .problem = .unknown_option, .arg = "--prefix" }, "unknown option '--prefix'", &.{ "dmg", "-o", "o", "--prefix", "p", "a" });
+}
+
+test "dmg help names its options" {
+    try expectCommand(.{ .help = .dmg }, &.{ "dmg", "--help" });
+    for ([_][]const u8{ "--volume-name", "--app-name", "--no-applications-link" }) |option| {
+        try testing.expect(std.mem.indexOf(u8, help(.dmg), option) != null);
+    }
 }

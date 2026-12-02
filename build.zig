@@ -3,8 +3,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-// Build helpers for packages that depend on macpack. Each one adds a step
-// that runs the `macpack` tool and returns its output as a cached LazyPath:
+// Build helpers for packages that depend on macpack: addUniversal, addZip,
+// addUdif and addDmg. Each one adds a step that runs the `macpack` tool and
+// returns its output as a cached LazyPath:
 //
 //     const macpack = @import("macpack");
 //     const dep = b.dependency("macpack", .{ .optimize = .ReleaseSafe });
@@ -82,6 +83,41 @@ pub fn addUdif(b: *std.Build, dep: *std.Build.Dependency, options: UdifOptions) 
     return output;
 }
 
+pub const DmgOptions = struct {
+    /// The app bundle to put on the volume.
+    app: std.Build.LazyPath,
+    /// The app's name on the volume, such as "UTCBar.app". There is no
+    /// default, because a generated directory's own name is a cache hash.
+    app_name: []const u8,
+    /// The name the volume mounts under, such as "UTCBar".
+    volume_name: []const u8,
+    /// Put a link to /Applications next to the app.
+    applications_link: bool = true,
+    /// The output's file name, such as "UTCBar.dmg".
+    name: []const u8,
+};
+
+/// Make a drag-to-install disk image: the app bundle on an HFS+ volume
+/// next to a link to /Applications, in a UDZO image.
+///
+/// The app directory is cached as `addZip` caches its directory: a
+/// generated one is tracked by its path, and any other one is read again
+/// on every build.
+pub fn addDmg(b: *std.Build, dep: *std.Build.Dependency, options: DmgOptions) std.Build.LazyPath {
+    const run = runTool(b, dep, b.fmt("macpack dmg {s}", .{options.name}));
+    run.addArgs(&.{ "dmg", "-o" });
+    const output = run.addOutputFileArg(options.name);
+    run.addArgs(&.{ "--volume-name", options.volume_name, "--app-name", options.app_name });
+    if (!options.applications_link) run.addArg("--no-applications-link");
+    run.addArg("--");
+    run.addDirectoryArg(options.app);
+    switch (options.app) {
+        .generated => {},
+        else => run.has_side_effects = true,
+    }
+    return output;
+}
+
 /// A step that runs the `macpack` tool from `dep`, which must be built for
 /// the build host.
 fn runTool(b: *std.Build, dep: *std.Build.Dependency, name: []const u8) *std.Build.Step.Run {
@@ -129,6 +165,7 @@ pub fn build(b: *std.Build) void {
     addCheckZip(b);
     addCheckUdif(b);
     addCheckHfsplus(b);
+    addCheckDmg(b);
     addGenUnicode(b, test_step);
     addCheckHfsNames(b, mod);
 }
@@ -401,4 +438,44 @@ fn addCheckHfsplus(b: *std.Build) void {
     for ([_][]const u8{ "sample.hfs", "sample-512.hfs", "large.hfs", "random.hfs" }) |image| {
         step.dependOn(&b.addInstallFile(out.path(b, image), b.fmt("check/{s}", .{image})).step);
     }
+}
+
+/// `zig build check-dmg`: build a sample app around a program for the host,
+/// make a disk image of it with `dmg.create`, and have real tools judge the
+/// image. On Linux that is `7z` and `fsck.hfsplus`, which must be installed.
+/// On macOS it is `hdiutil`, `diskutil`, `ditto`, `fsck_hfs` and `codesign`.
+fn addCheckDmg(b: *std.Build) void {
+    const step = b.step("check-dmg", "Make a disk image of a sample app; check it with 7z and fsck.hfsplus (Linux) or hdiutil, ditto, fsck_hfs and codesign (macOS)");
+
+    // Everything here runs on the build host, whatever -Dtarget says.
+    const host_macpack = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const tool = b.addExecutable(.{
+        .name = "check-dmg",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/check_dmg.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "macpack", .module = host_macpack }},
+        }),
+    });
+    // The app's executable, which the macOS check copies out and runs.
+    const sample = b.addExecutable(.{
+        .name = "Sample",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/hello.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+
+    const run = b.addRunArtifact(tool);
+    // It checks external tools, so it runs every time.
+    run.has_side_effects = true;
+    const out = run.addOutputDirectoryArg("check-dmg");
+    run.addArtifactArg(sample);
+    step.dependOn(&b.addInstallFile(out.path(b, "Sample.dmg"), "check/Sample.dmg").step);
 }

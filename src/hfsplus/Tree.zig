@@ -186,11 +186,31 @@ pub fn fromDir(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options: Loa
     errdefer tree.deinit();
     const stat = try dir.stat(io);
     tree.setRootAttrs(attrsOf(stat, options));
-    try tree.loadDir(io, dir, dir, .root, "", options);
+    try tree.loadEntries(io, dir, dir, .root, "", options);
     return tree;
 }
 
-fn loadDir(
+/// Load the contents of `dir`, which must be open for iteration, into a
+/// new folder named `name` under `parent`. The folder takes the mode of
+/// `dir` itself. Everything else is as `fromDir` does it, and `dir` must
+/// stay open until the volume is written. Use it to put a directory from
+/// disk beside other entries, such as an app bundle beside a link to
+/// /Applications.
+pub fn addFromDir(
+    tree: *Tree,
+    io: std.Io,
+    parent: Id,
+    name: []const u8,
+    dir: std.Io.Dir,
+    options: LoadOptions,
+) LoadError!Id {
+    const stat = try dir.stat(io);
+    const id = try tree.addDir(parent, name, attrsOf(stat, options));
+    try tree.loadEntries(io, dir, dir, id, "", options);
+    return id;
+}
+
+fn loadEntries(
     tree: *Tree,
     io: std.Io,
     root: std.Io.Dir,
@@ -222,7 +242,7 @@ fn loadDir(
                 const id = try tree.addDir(parent, name, attrs);
                 var sub = try dir.openDir(io, name, .{ .iterate = true, .follow_symlinks = false });
                 defer sub.close(io);
-                try tree.loadDir(io, root, sub, id, sub_path, options);
+                try tree.loadEntries(io, root, sub, id, sub_path, options);
             },
             .file => _ = try tree.addFile(parent, name, .{ .path = .{ .dir = root, .sub_path = sub_path } }, attrs),
             .sym_link => {
@@ -426,6 +446,73 @@ test "fromDir takes modes from the host" {
 
     // Let cleanup back in.
     try tmp.dir.setPermissions(io, .fromMode(0o755));
+}
+
+test "addFromDir loads a directory as a named folder beside other entries" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Contents/MacOS");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Contents/MacOS/demo", .data = "exe" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Contents/Info.plist", .data = "<plist/>" });
+    try tmp.dir.symLink(io, "MacOS/demo", "Contents/Current", .{});
+
+    var tree: Tree = try .init(testing.allocator);
+    defer tree.deinit();
+    const readme = try tree.addFile(.root, "README", .{ .bytes = "hi" }, .file);
+    const app = try tree.addFromDir(io, .root, "Demo.app", tmp.dir, .{ .uid = 501, .gid = 20 });
+    const link = try tree.addSymlink(.root, "Applications", "/Applications", .symlink);
+
+    try testing.expectEqual(@as(u32, 1), @backingInt(readme));
+    try testing.expectEqual(@as(u32, 2), @backingInt(app));
+    try testing.expectEqual(@as(u32, 8), @backingInt(link));
+    try testing.expect(tree.node(app).kind == .dir);
+    try testing.expectEqual(Id.root, tree.node(app).parent);
+    try testing.expectEqual(@as(u32, 501), tree.node(app).attrs.uid);
+
+    const want = [_][]const u8{
+        "Demo.app",
+        "Demo.app/Contents",
+        "Demo.app/Contents/Current",
+        "Demo.app/Contents/Info.plist",
+        "Demo.app/Contents/MacOS",
+        "Demo.app/Contents/MacOS/demo",
+    };
+    for (want, 2..) |path, i| {
+        const got = try tree.pathAlloc(testing.allocator, @fromBackingInt(@intCast(i)));
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(path, got);
+    }
+    try testing.expectEqualStrings("MacOS/demo", tree.nodes.items[4].kind.symlink);
+    // File paths are relative to the loaded directory, not to the tree.
+    const plist = tree.nodes.items[5].kind.file.path;
+    try testing.expectEqual(tmp.dir.handle, plist.dir.handle);
+    try testing.expectEqualStrings("Contents/Info.plist", plist.sub_path);
+    try testing.expectEqualStrings("Contents/MacOS/demo", tree.nodes.items[7].kind.file.path.sub_path);
+}
+
+test "addFromDir takes the folder's own mode from the host" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o750));
+    var tree: Tree = try .init(testing.allocator);
+    defer tree.deinit();
+    const app = try tree.addFromDir(io, .root, "Demo.app", tmp.dir, .{});
+    try testing.expectEqual(@as(u12, 0o750), tree.node(app).attrs.mode);
+    try tmp.dir.setPermissions(io, .fromMode(0o755));
+}
+
+test "addFromDir checks the name and the parent like addDir" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tree: Tree = try .init(testing.allocator);
+    defer tree.deinit();
+    const file = try tree.addFile(.root, "file", .{ .bytes = "" }, .file);
+    try testing.expectError(error.InvalidName, tree.addFromDir(testing.io, .root, "a/b", tmp.dir, .{}));
+    try testing.expectError(error.NotADirectory, tree.addFromDir(testing.io, file, "x", tmp.dir, .{}));
+    try testing.expectEqual(@as(usize, 2), tree.nodes.items.len);
 }
 
 test "fromDir of an empty directory is just the root" {

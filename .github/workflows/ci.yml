@@ -48,6 +48,10 @@ jobs:
       # Checks sample volumes with fsck.hfsplus and compares what 7z reads back.
       - name: Check HFS+ volumes
         run: zig build check-hfsplus --summary all
+      # Makes a disk image of a sample app, tests it with 7z, and checks its
+      # HFS+ partition with fsck.hfsplus and a 7z read-back.
+      - name: Check a sample disk image
+        run: zig build check-dmg --summary all
 
   macos:
     name: Verify with Apple tools
@@ -66,7 +70,8 @@ jobs:
       - name: Verify a sample universal binary
         run: zig build check-universal --summary all
       # Builds examples/consumer, checks its universal binary with lipo,
-      # extracts its zip with ditto and runs the extracted app.
+      # extracts its zip with ditto and runs the extracted app, and verifies
+      # and mounts its disk image and runs the app from it.
       - name: Verify the build helper example
         run: zig build check-consumer --summary all
       # Extracts the sample zip with ditto and unzip, and lists it with zipinfo.
@@ -83,3 +88,8 @@ jobs:
       # Compares name storage and ordering with an HFS+ volume made by hdiutil.
       - name: Verify HFS+ file names
         run: zig build check-hfs-names --summary all
+      # Verifies and mounts a sample app's disk image, copies the app out with
+      # ditto and runs it, checks the volume with fsck_hfs, then signs the
+      # image ad hoc and verifies it again.
+      - name: Verify a sample disk image
+        run: zig build check-dmg --summary all
