@@ -29,6 +29,32 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
     addCheckUniversal(b, exe);
+    addCheckHfsplus(b, mod);
+}
+
+/// `zig build check-hfsplus`: write sample HFS+ volume images and have real
+/// tools judge them. On Linux that is `fsck.hfsplus` and `7z`, which must be
+/// installed. On macOS it is `hdiutil`, `fsck_hfs` and a read-only mount.
+fn addCheckHfsplus(b: *std.Build, macpack: *std.Build.Module) void {
+    const step = b.step("check-hfsplus", "Write sample HFS+ volumes; verify them with fsck.hfsplus and 7z, or with Apple tools on macOS");
+
+    const check = b.addExecutable(.{
+        .name = "check-hfsplus",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/check_hfsplus.zig"),
+            .target = macpack.resolved_target,
+            .optimize = macpack.optimize,
+            .imports = &.{.{ .name = "macpack", .module = macpack }},
+        }),
+    });
+    const run = b.addRunArtifact(check);
+    const out = run.addOutputDirectoryArg("hfsplus");
+    // The tools are the point, so run them every time.
+    run.has_side_effects = true;
+
+    for ([_][]const u8{ "sample.hfs", "sample-512.hfs", "large.hfs", "random.hfs" }) |image| {
+        step.dependOn(&b.addInstallFile(out.path(b, image), b.fmt("check/{s}", .{image})).step);
+    }
 }
 
 /// `zig build check-universal`: merge a sample program built for arm64 and
