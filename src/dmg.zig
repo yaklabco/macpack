@@ -12,6 +12,10 @@
 //! });
 //! ```
 //!
+//! `create` is `Image.init`, which loads the app and plans the volume, then
+//! `Image.write`. Call them apart to find every problem with the app
+//! before creating any output.
+//!
 //! The volume holds exactly two entries at its root:
 //!
 //! - the app, loaded with `hfsplus.Tree.addFromDir`: folders, files and
@@ -70,7 +74,9 @@ pub const Diagnostic = struct {
     }
 };
 
-pub const Error = Tree.LoadError || hfsplus.InitError || hfsplus.WriteError || udif.Error;
+pub const InitError = Tree.LoadError || hfsplus.InitError;
+pub const WriteError = hfsplus.WriteError || udif.Error || std.mem.Allocator.Error;
+pub const Error = InitError || WriteError;
 
 /// The tree of the volume: the contents of `app` in a folder named
 /// `options.app_name`, then the link to /Applications. `app` must be open
@@ -91,9 +97,63 @@ pub fn volumeTree(
     return tree;
 }
 
+/// A planned disk image: the app is loaded and the volume laid out, so
+/// every problem with the app has shown up, but nothing is written yet.
+pub const Image = struct {
+    gpa: std.mem.Allocator,
+    /// On the heap, because `volume` points at it.
+    tree: *Tree,
+    volume: hfsplus.Volume,
+    compression: std.compress.flate.Compress.Options,
+
+    /// Load `app`, which must be open for iteration, and plan its volume.
+    /// `app` must stay open until the image is written, because its files
+    /// are read then.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, app: std.Io.Dir, options: Options) InitError!Image {
+        const tree = try gpa.create(Tree);
+        errdefer gpa.destroy(tree);
+        tree.* = try volumeTree(gpa, io, app, options);
+        errdefer tree.deinit();
+
+        var blame: hfsplus.Diagnostic = .{};
+        var volume = hfsplus.Volume.init(gpa, io, tree, .{
+            .volume_name = options.volume_name,
+            .timestamp = options.timestamp,
+            .slack = options.slack,
+            .diagnostic = &blame,
+        }) catch |err| {
+            if (options.diagnostic) |d| if (blame.node) |node| d.set(gpa, tree, node);
+            return err;
+        };
+        errdefer volume.deinit();
+        // `write` holds the whole volume in memory at once.
+        if (std.math.cast(usize, volume.size()) == null) return error.VolumeTooLarge;
+
+        return .{ .gpa = gpa, .tree = tree, .volume = volume, .compression = options.compression };
+    }
+
+    pub fn deinit(image: *Image) void {
+        image.volume.deinit();
+        image.tree.deinit();
+        image.gpa.destroy(image.tree);
+        image.* = undefined;
+    }
+
+    /// Write the UDZO image. The volume is built in memory before it is
+    /// compressed, so this needs about as much memory as the app's size.
+    pub fn write(image: *const Image, io: std.Io, w: *std.Io.Writer) WriteError!void {
+        const raw = try image.gpa.alloc(u8, @intCast(image.volume.size()));
+        defer image.gpa.free(raw);
+        var raw_writer: std.Io.Writer = .fixed(raw);
+        try image.volume.write(io, &raw_writer);
+        std.debug.assert(raw_writer.end == raw.len);
+
+        try udif.write(image.gpa, w, raw, .{ .compression = image.compression });
+    }
+};
+
 /// Write a UDZO disk image holding the app in `app`, which must be open
-/// for iteration. The whole volume is built in memory before it is
-/// compressed, so this needs about as much memory as the app's size.
+/// for iteration: `Image.init`, then `Image.write`.
 pub fn create(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -101,30 +161,9 @@ pub fn create(
     app: std.Io.Dir,
     options: Options,
 ) Error!void {
-    var tree = try volumeTree(gpa, io, app, options);
-    defer tree.deinit();
-
-    var blame: hfsplus.Diagnostic = .{};
-    var volume = hfsplus.Volume.init(gpa, io, &tree, .{
-        .volume_name = options.volume_name,
-        .timestamp = options.timestamp,
-        .slack = options.slack,
-        .diagnostic = &blame,
-    }) catch |err| {
-        if (options.diagnostic) |d| if (blame.node) |node| d.set(gpa, &tree, node);
-        return err;
-    };
-    defer volume.deinit();
-
-    // udif needs the whole volume at once.
-    const size = std.math.cast(usize, volume.size()) orelse return error.VolumeTooLarge;
-    const raw = try gpa.alloc(u8, size);
-    defer gpa.free(raw);
-    var raw_writer: std.Io.Writer = .fixed(raw);
-    try volume.write(io, &raw_writer);
-    std.debug.assert(raw_writer.end == raw.len);
-
-    try udif.write(gpa, w, raw, .{ .compression = options.compression });
+    var image: Image = try .init(gpa, io, app, options);
+    defer image.deinit();
+    try image.write(io, w);
 }
 
 const testing = std.testing;
@@ -314,6 +353,25 @@ test "the image is the HFS+ volume of the tree, wrapped as UDZO" {
     try testing.expectEqual(@as(u32, 1_796_169_600 + hfs_epoch_offset), std.mem.readInt(u32, volume[1024 + 20 ..][0..4], .big));
     // The slack shows as free blocks.
     try testing.expectEqual(@as(u32, (1 << 20) / 4096), std.mem.readInt(u32, volume[1024 + 48 ..][0..4], .big));
+}
+
+test "an image planned first, then written, is what create writes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try makeApp(tmp.dir);
+    const want = try createAlloc(tmp.dir, demo_options);
+    defer gpa_for_tests.free(want);
+
+    var image: Image = try .init(gpa_for_tests, testing.io, tmp.dir, demo_options);
+    defer image.deinit();
+    // Planning loads every entry and sizes the volume before anything is
+    // written.
+    try testing.expectEqual(want_tree.len + 1, image.tree.nodes.items.len);
+    try testing.expect(image.volume.size() > exe_bytes.len);
+    var got: std.Io.Writer.Allocating = .init(gpa_for_tests);
+    defer got.deinit();
+    try image.write(testing.io, &got.writer);
+    try testing.expectEqualSlices(u8, want, got.written());
 }
 
 test "the same app gives the same bytes" {
