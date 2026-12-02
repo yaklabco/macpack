@@ -39,6 +39,27 @@ Symlinks stay symlinks and executables keep their execute bit, so `ditto -x -k`,
 
 `zig build check-zip` zips a sample app and checks it with `unzip`, plus `7z` on Linux or `ditto` and `zipinfo` on macOS. It fails if a tool is missing.
 
+## HFS+ volumes
+
+Build a raw HFS+ volume image, the file system inside a disk image, from a directory tree:
+
+```zig
+const hfsplus = @import("macpack").hfsplus;
+
+var tree: hfsplus.Tree = try .init(gpa);
+defer tree.deinit();
+const app = try tree.addDir(.root, "UTCBar.app", .dir);
+_ = try tree.addFile(app, "utcbar", .{ .bytes = exe }, .executable);
+_ = try tree.addSymlink(.root, "Applications", "/Applications", .symlink);
+try hfsplus.write(gpa, io, writer, &tree, .{ .volume_name = "UTCBar" });
+```
+
+`hfsplus.Tree.fromDir` loads a directory from disk instead, sorted by name and without following symbolic links. The volume is plain HFS+: case-insensitive, no journal, 4 KiB blocks by default, and exactly as large as its contents unless you ask for free space. The same tree always gives the same bytes. Every date defaults to 2001-01-01 UTC and every owner to user 99, which macOS shows as whoever is looking.
+
+Names are stored the way HFS+ keeps them: decomposed, and with a `:` stored as `/`. Two names in one folder that HFS+ would treat as the same name are an error, because the volume could hold only one of them. That covers names that differ only in case, and two spellings of one name, such as a precomposed and a decomposed "é". There are no resource forks, hard links or extended attributes.
+
+`zig build check-hfsplus` writes sample volumes and has real tools judge them. On Linux it needs `fsck.hfsplus` (from hfsprogs, a build that accepts image files) and `7z`. On macOS it uses `hdiutil`, `fsck_hfs` and a read-only mount.
+
 ## Disk images
 
 `udif.write` wraps a raw volume, such as an HFS+ volume, in a UDZO disk image: the compressed `.dmg` format that `hdiutil` makes and macOS mounts.
