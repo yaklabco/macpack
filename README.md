@@ -39,9 +39,22 @@ Symlinks stay symlinks and executables keep their execute bit, so `ditto -x -k`,
 
 `zig build check-zip` zips a sample app and checks it with `unzip`, plus `7z` on Linux or `ditto` and `zipinfo` on macOS. It fails if a tool is missing.
 
+## Disk images
+
+`udif.write` wraps a raw volume, such as an HFS+ volume, in a UDZO disk image: the compressed `.dmg` format that `hdiutil` makes and macOS mounts.
+
+```zig
+const macpack = @import("macpack");
+try macpack.udif.write(gpa, writer, volume_bytes, .{});
+```
+
+The volume is compressed with zlib in 1 MiB chunks, and all-zero chunks take no space. The image has no partition map, as `hdiutil create -layout NONE` makes, and the same volume always gives the same bytes.
+
+`zig build check-udif` checks sample images with 7z on Linux, which needs p7zip installed, and with `hdiutil verify` and `hdiutil attach` on macOS.
+
 ## HFS+ file names
 
-The disk image writer is not here yet, but its Unicode layer is. `unicode.hfsName` converts a UTF-8 file name to the UTF-16 form an HFS+ catalog stores, and `unicode.compareNames` orders two stored names as the catalog does:
+The HFS+ volume writer is not here yet, but its Unicode layer is. `unicode.hfsName` converts a UTF-8 file name to the UTF-16 form an HFS+ catalog stores, and `unicode.compareNames` orders two stored names as the catalog does:
 
 ```zig
 const name = try macpack.unicode.hfsName(gpa, "Café.app"); // "Cafe", U+0301, ".app"

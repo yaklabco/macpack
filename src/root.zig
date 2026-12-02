@@ -4,6 +4,7 @@
 
 pub const fat = @import("fat.zig");
 pub const zip = @import("zip.zig");
+pub const udif = @import("udif.zig");
 pub const unicode = @import("unicode.zig");
 
 test {

@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
 
     addCheckUniversal(b, exe);
     addCheckZip(b);
+    addCheckUdif(b);
     addGenUnicode(b, test_step);
     addCheckHfsNames(b, mod);
 }
@@ -229,5 +230,32 @@ fn addCheckUniversal(b: *std.Build, macpack: *std.Build.Step.Compile) void {
     const run = std.Build.Step.Run.create(b, "run universal binary");
     run.addFileArg(universal);
     run.expectStdErrMatch("hello from ");
+    step.dependOn(&run.step);
+}
+
+/// `zig build check-udif`: wrap sample volumes in UDZO images and check them
+/// with independent tools: 7-Zip on Linux, hdiutil on macOS.
+fn addCheckUdif(b: *std.Build) void {
+    const step = b.step("check-udif", "Wrap sample volumes in UDZO images; check them with 7z (Linux) or hdiutil (macOS)");
+
+    // The tool runs on the build host, whatever -Dtarget says.
+    const host_macpack = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const tool = b.addExecutable(.{
+        .name = "check-udif",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/check_udif.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "macpack", .module = host_macpack }},
+        }),
+    });
+    const run = b.addRunArtifact(tool);
+    // It checks external tools, so it runs every time.
+    run.has_side_effects = true;
+    _ = run.addOutputDirectoryArg("check-udif");
     step.dependOn(&run.step);
 }

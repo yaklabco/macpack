@@ -37,6 +37,9 @@ jobs:
       # Tests and extracts the sample zip with 7z and unzip.
       - name: Check a sample zip
         run: zig build check-zip --summary all
+      # Wraps sample bytes in a UDZO image, then tests and extracts it with 7z.
+      - name: Check UDZO images
+        run: zig build check-udif --summary all
 
   macos:
     name: Verify with Apple tools
@@ -57,6 +60,10 @@ jobs:
       # Extracts the sample zip with ditto and unzip, and lists it with zipinfo.
       - name: Verify a sample zip
         run: zig build check-zip --summary all
+      # Wraps an hdiutil-made HFS+ volume, then verifies and mounts the image
+      # with hdiutil. Also prints hdiutil's own UDZO layout as evidence.
+      - name: Verify UDZO images with hdiutil
+        run: zig build check-udif --summary all
       # Compares name storage and ordering with an HFS+ volume made by hdiutil.
       - name: Verify HFS+ file names
         run: zig build check-hfs-names --summary all
