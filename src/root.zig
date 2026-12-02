@@ -3,6 +3,7 @@
 //! macpack: package macOS apps from any host, in pure Zig.
 
 pub const fat = @import("fat.zig");
+pub const unicode = @import("unicode.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

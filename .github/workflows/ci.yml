@@ -27,7 +27,7 @@ jobs:
         with:
           version: 0.17.1
       - name: Check formatting
-        run: zig fmt --check build.zig src test
+        run: zig fmt --check build.zig src test tools
       - name: Unit tests
         run: zig build test --summary all
       - name: Build a sample universal binary
@@ -49,3 +49,6 @@ jobs:
       # Checks the merged sample with lipo and runs it.
       - name: Verify a sample universal binary
         run: zig build check-universal --summary all
+      # Compares name storage and ordering with an HFS+ volume made by hdiutil.
+      - name: Verify HFS+ file names
+        run: zig build check-hfs-names --summary all

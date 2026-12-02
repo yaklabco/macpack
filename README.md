@@ -23,6 +23,18 @@ try macpack.fat.merge(writer, &.{ arm64_bytes, x86_64_bytes });
 
 The output matches `lipo -create` byte for byte. Slices are ordered by alignment, x86_64 first, and placed on 4 KiB or 16 KiB (arm64) boundaries.
 
+## HFS+ file names
+
+The disk image writer is not here yet, but its Unicode layer is. `unicode.hfsName` converts a UTF-8 file name to the UTF-16 form an HFS+ catalog stores, and `unicode.compareNames` orders two stored names as the catalog does:
+
+```zig
+const name = try macpack.unicode.hfsName(gpa, "Café.app"); // "Cafe", U+0301, ".app"
+defer gpa.free(name);
+const order = macpack.unicode.compareNames(name, other_name);
+```
+
+Both follow Apple's [TN1150](https://developer.apple.com/library/archive/technotes/tn/tn1150.html) and not the current Unicode standard, because HFS+ froze its tables. Names are decomposed with the Unicode 3.2 tables, apart from three ranges that stay composed. Names are compared without regard to case, using the technote's own folding table. The tables are generated from the data in [tools/unicode](tools/unicode/README.md).
+
 ## Development
 
 You need Zig 0.17.1.
@@ -30,10 +42,14 @@ You need Zig 0.17.1.
 ```sh
 zig build test              # unit tests
 zig build check-universal   # merge a sample universal binary
+zig build check-hfs-names   # build the HFS+ name check, and run it on macOS
+zig build gen-unicode       # regenerate src/unicode_tables.zig
 ```
 
 On macOS, `check-universal` also verifies the sample with `lipo` and runs it. CI runs it on both Linux and macOS.
 
+`check-hfs-names` needs macOS to do its work. It creates a scratch HFS+ disk image with `hdiutil`, makes files on it, and checks that macOS stores and sorts their names as `unicode.hfsName` and `unicode.compareNames` say. CI runs it on macOS.
+
 ## License
 
-macpack is licensed under the [Apache License 2.0](LICENSE).
+macpack is licensed under the [Apache License 2.0](LICENSE). The [NOTICE](NOTICE) file covers the Unicode data it includes.
