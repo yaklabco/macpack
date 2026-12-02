@@ -4,7 +4,74 @@ Package macOS apps from any host, in pure Zig.
 
 macpack turns a built `.app` into the artefacts you ship: a universal binary, a zip, and a compressed drag-to-install disk image. It needs no Apple tools, no shell scripts and no Mac, so `zig build` can produce a release from Linux. Code signing and notarization are left to [rcodesign](https://github.com/indygreg/apple-platform-rs).
 
-macpack is in early development. Universal binaries work today. Zip and disk image support are next.
+macpack is in early development. Universal binaries, zips and UDZO disk images work today. An HFS+ volume writer and a one-step `.dmg` builder are next.
+
+You can use macpack three ways: from `build.zig` through its build helpers, as the `macpack` command line tool, or as a Zig library. The sections after those two cover the library, one module at a time.
+
+## From build.zig
+
+Add macpack to your `build.zig.zon`:
+
+```sh
+zig fetch --save git+https://github.com/yaklabco/macpack
+```
+
+Then call the helpers from your `build.zig`. Each one adds a step that runs the `macpack` tool and returns its output as a `std.Build.LazyPath`, so the result is cached and can feed any other step. This example builds an app for both Mac architectures, merges them, lays out `Demo.app` and zips it:
+
+```zig
+const std = @import("std");
+const macpack = @import("macpack");
+
+pub fn build(b: *std.Build) void {
+    // The tool runs on the build machine, so give it no target.
+    const dep = b.dependency("macpack", .{ .optimize = .ReleaseSafe });
+
+    var thin: [2]std.Build.LazyPath = undefined;
+    for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &thin) |arch, *bin| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("demo-{t}", .{arch}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .macos }),
+                .optimize = .ReleaseSmall,
+            }),
+        });
+        bin.* = exe.getEmittedBin();
+    }
+    const universal = macpack.addUniversal(b, dep, .{ .inputs = &thin, .name = "demo" });
+
+    // A step of your own that lays out Demo.app around `universal`, as
+    // Contents/MacOS/demo next to Contents/Info.plist.
+    const app: std.Build.LazyPath = layOutApp(b, universal);
+
+    const zip = macpack.addZip(b, dep, .{ .dir = app, .prefix = "Demo.app", .name = "Demo.zip" });
+    b.getInstallStep().dependOn(&b.addInstallFile(zip, "Demo.zip").step);
+}
+```
+
+The helpers are:
+
+- `addUniversal(b, dep, .{ .inputs, .name })` merges thin Mach-O files into a universal binary.
+- `addZip(b, dep, .{ .dir, .prefix, .name })` zips a directory tree. Every entry goes under `prefix`, such as `"Demo.app"`. An empty prefix puts the tree's contents at the top level.
+- `addUdif(b, dep, .{ .volume, .name })` wraps a raw disk volume in a UDZO disk image.
+
+Every input is tracked, so a step reruns only when its inputs change. For `addZip`, pass a directory that a build step generates, such as a `WriteFiles` or `Run` output. Its path changes whenever its contents do, so the zip is cached. A directory in the source tree is zipped again on every build, because the build cannot see changes inside it.
+
+[examples/consumer](examples/consumer/build.zig) is the full version of this example, including the step that lays out the bundle with a symlink in it. `zig build check-consumer` builds it, and on macOS checks the results with `lipo` and `ditto` and runs the app.
+
+## Command line
+
+`zig build` installs the `macpack` tool to `zig-out/bin`.
+
+```sh
+macpack fat -o UTCBar utcbar-arm64 utcbar-x86_64   # universal binary
+macpack zip -o UTCBar.zip UTCBar.app               # zip, with UTCBar.app/ at the top
+macpack udif -o UTCBar.dmg UTCBar.hfs              # UDZO disk image of a raw volume
+```
+
+`macpack zip` puts the entries under the directory's own name, as `ditto -c -k --keepParent` does. `--prefix <name>` picks another name, and `--prefix ''` puts the contents at the top level.
+
+Each command reads and checks its inputs first. It then writes the output to a temporary file and renames it into place once it is complete, so a failed run never leaves a partial file. The exit status is 0 on success, 1 on failure and 2 for a usage error. `macpack --help` and `macpack <command> --help` describe the options.
 
 ## Universal binaries
 
@@ -71,11 +138,14 @@ You need Zig 0.17.1.
 ```sh
 zig build test              # unit tests
 zig build check-universal   # merge a sample universal binary
+zig build check-consumer    # build examples/consumer with the build helpers
 zig build check-hfs-names   # build the HFS+ name check, and run it on macOS
 zig build gen-unicode       # regenerate src/unicode_tables.zig
 ```
 
 On macOS, `check-universal` also verifies the sample with `lipo` and runs it. CI runs it on both Linux and macOS.
+
+`check-consumer` runs `zig build check` in [examples/consumer](examples/consumer), a separate package that depends on macpack by path, as an app would. On macOS that build also checks its universal binary with `lipo`, extracts its zip with `ditto` and runs the extracted app. CI runs it on both Linux and macOS.
 
 `check-hfs-names` needs macOS to do its work. It creates a scratch HFS+ disk image with `hdiutil`, makes about 115,000 files on it, and checks that macOS stores and sorts their names as `unicode.hfsName` and `unicode.compareNames` say. CI runs it on macOS.
 
