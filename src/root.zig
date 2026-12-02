@@ -3,6 +3,7 @@
 //! macpack: package macOS apps from any host, in pure Zig.
 
 pub const fat = @import("fat.zig");
+pub const hfsplus = @import("hfsplus.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
