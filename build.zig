@@ -32,6 +32,7 @@ pub fn build(b: *std.Build) void {
     addCheckZip(b);
     addCheckUdif(b);
     addCheckHfsplus(b);
+    addCheckDmg(b);
     addGenUnicode(b, test_step);
     addCheckHfsNames(b, mod);
 }
@@ -290,4 +291,44 @@ fn addCheckHfsplus(b: *std.Build) void {
     for ([_][]const u8{ "sample.hfs", "sample-512.hfs", "large.hfs", "random.hfs" }) |image| {
         step.dependOn(&b.addInstallFile(out.path(b, image), b.fmt("check/{s}", .{image})).step);
     }
+}
+
+/// `zig build check-dmg`: build a sample app around a program for the host,
+/// make a disk image of it with `dmg.create`, and have real tools judge the
+/// image. On Linux that is `7z` and `fsck.hfsplus`, which must be installed.
+/// On macOS it is `hdiutil`, `diskutil`, `ditto`, `fsck_hfs` and `codesign`.
+fn addCheckDmg(b: *std.Build) void {
+    const step = b.step("check-dmg", "Make a disk image of a sample app; check it with 7z and fsck.hfsplus (Linux) or hdiutil, ditto, fsck_hfs and codesign (macOS)");
+
+    // Everything here runs on the build host, whatever -Dtarget says.
+    const host_macpack = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const tool = b.addExecutable(.{
+        .name = "check-dmg",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/check_dmg.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "macpack", .module = host_macpack }},
+        }),
+    });
+    // The app's executable, which the macOS check copies out and runs.
+    const sample = b.addExecutable(.{
+        .name = "Sample",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/hello.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+
+    const run = b.addRunArtifact(tool);
+    // It checks external tools, so it runs every time.
+    run.has_side_effects = true;
+    const out = run.addOutputDirectoryArg("check-dmg");
+    run.addArtifactArg(sample);
+    step.dependOn(&b.addInstallFile(out.path(b, "Sample.dmg"), "check/Sample.dmg").step);
 }

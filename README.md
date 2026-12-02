@@ -4,7 +4,7 @@ Package macOS apps from any host, in pure Zig.
 
 macpack turns a built `.app` into the artefacts you ship: a universal binary, a zip, and a compressed drag-to-install disk image. It needs no Apple tools, no shell scripts and no Mac, so `zig build` can produce a release from Linux. Code signing and notarization are left to [rcodesign](https://github.com/indygreg/apple-platform-rs).
 
-macpack is in early development. Universal binaries work today. Zip and disk image support are next.
+macpack is in early development. Universal binaries, zips and drag-to-install disk images work today from Zig. The command line and build.zig helpers are next.
 
 ## Universal binaries
 
@@ -54,7 +54,7 @@ _ = try tree.addSymlink(.root, "Applications", "/Applications", .symlink);
 try hfsplus.write(gpa, io, writer, &tree, .{ .volume_name = "UTCBar" });
 ```
 
-`hfsplus.Tree.fromDir` loads a directory from disk instead, sorted by name and without following symbolic links. The volume is plain HFS+: case-insensitive, no journal, 4 KiB blocks by default, and exactly as large as its contents unless you ask for free space. The same tree always gives the same bytes. Every date defaults to 2001-01-01 UTC and every owner to user 99, which macOS shows as whoever is looking.
+`hfsplus.Tree.fromDir` loads a directory from disk instead, sorted by name and without following symbolic links. `Tree.addFromDir` loads one as a named folder beside other entries. The volume is plain HFS+: case-insensitive, no journal, 4 KiB blocks by default, and exactly as large as its contents unless you ask for free space. The same tree always gives the same bytes. Every date defaults to 2001-01-01 UTC and every owner to user 99, which macOS shows as whoever is looking.
 
 Names are stored the way HFS+ keeps them: decomposed, and with a `:` stored as `/`. Two names in one folder that HFS+ would treat as the same name are an error, because the volume could hold only one of them. That covers names that differ only in case, and two spellings of one name, such as a precomposed and a decomposed "é". There are no resource forks, hard links or extended attributes.
 
@@ -73,9 +73,29 @@ The volume is compressed with zlib in 1 MiB chunks, and all-zero chunks take no 
 
 `zig build check-udif` checks sample images with 7z on Linux, which needs p7zip installed, and with `hdiutil verify` and `hdiutil attach` on macOS.
 
+## Drag-to-install disk images
+
+`dmg.create` turns a built app bundle into the `.dmg` you ship: an HFS+ volume holding the app and a link to `/Applications`, in a UDZO image.
+
+```zig
+const macpack = @import("macpack");
+var app = try std.Io.Dir.cwd().openDir(io, "zig-out/UTCBar.app", .{ .iterate = true });
+defer app.close(io);
+try macpack.dmg.create(gpa, io, writer, app, .{
+    .volume_name = "UTCBar",
+    .app_name = "UTCBar.app",
+});
+```
+
+The app keeps its folders, symbolic links (such as a framework's `Versions/Current`), execute bits and `_CodeSignature` folder, which is where a bundle's signature lives. Extended attributes and resource forks are not kept, so a file that carries its signature in one, such as a signed script in `Contents/MacOS`, loses it. Set `applications_link = false` to leave the link out. The same app gives the same bytes: dates default to 2001-01-01 UTC and owners to user 99. The volume is built in memory before it is compressed, so it takes about as much memory as the app. There is no background image or Finder window layout yet.
+
+Sign, notarize and staple the image with rcodesign afterwards. An ad hoc `codesign` signature leaves it valid for `hdiutil verify`.
+
+`zig build check-dmg` makes an image of a sample app around a real executable. On Linux it tests the image with `7z` and checks the volume with `fsck.hfsplus`. On macOS it verifies and mounts the image with `hdiutil`, copies the app out with `ditto` and runs it, checks the volume with `fsck_hfs`, and signs the image ad hoc with `codesign`.
+
 ## HFS+ file names
 
-The HFS+ volume writer is not here yet, but its Unicode layer is. `unicode.hfsName` converts a UTF-8 file name to the UTF-16 form an HFS+ catalog stores, and `unicode.compareNames` orders two stored names as the catalog does:
+The HFS+ volume writer stores names through its Unicode layer, which is public too. `unicode.hfsName` converts a UTF-8 file name to the UTF-16 form an HFS+ catalog stores, and `unicode.compareNames` orders two stored names as the catalog does:
 
 ```zig
 const name = try macpack.unicode.hfsName(gpa, "Café.app"); // "Cafe", U+0301, ".app"
@@ -92,6 +112,7 @@ You need Zig 0.17.1.
 ```sh
 zig build test              # unit tests
 zig build check-universal   # merge a sample universal binary
+zig build check-dmg         # make and check a sample disk image
 zig build check-hfs-names   # build the HFS+ name check, and run it on macOS
 zig build gen-unicode       # regenerate src/unicode_tables.zig
 ```
