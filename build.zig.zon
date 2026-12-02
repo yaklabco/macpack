@@ -9,5 +9,6 @@
         "src",
         "LICENSE",
         "README.md",
+        "CHANGELOG.md",
     },
 }
